@@ -568,16 +568,21 @@ class DockerRuntime:
             env["API_BASE_URL"] = self.settings.container_api_base_url
         if spec.name in {"fact_check", "debate"}:
             env["DATABASE_URL"] = self.settings.container_api_base_url
-        names = {
-            "UPSTAGE_API_KEY",
-            "UPSTAGE_BASE_URL",
-            "SOLAR_MODEL",
-            "DOCUMENT_PARSE_URL",
-            "DOCUMENT_PARSE_MODEL",
-            "ORCHESTRATOR_API_KEY",
-            "REPO_PATH",
-            "REPO_URL",
-        }
+
+        names = {"ORCHESTRATOR_API_KEY"}
+        if spec.name in {"filter", "parser", "fact_check", "debate", "final_audit"}:
+            names.update(
+                {
+                    "UPSTAGE_API_KEY",
+                    "UPSTAGE_BASE_URL",
+                    "SOLAR_MODEL",
+                }
+            )
+        if spec.name in {"filter", "parser"}:
+            names.update({"DOCUMENT_PARSE_URL", "DOCUMENT_PARSE_MODEL"})
+        if spec.name == "fact_check":
+            names.update({"REPO_PATH", "REPO_URL"})
+
         for name in names:
             value = os.getenv(name)
             if value:

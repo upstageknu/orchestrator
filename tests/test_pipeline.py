@@ -63,3 +63,17 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
     assert environment["UPSTAGE_BASE_URL"] == "https://api.upstage.ai/v1"
     assert environment["SOLAR_MODEL"] == "solar-pro3"
     assert not {"LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"} & environment.keys()
+
+    dedup_spec = AgentSpec(
+        name="dedup",
+        repo_dir=tmp_path / "dedup",
+        repo_url="git@example.invalid/dedup.git",
+        internal_port=8000,
+    )
+    dedup_environment = DockerRuntime(settings)._agent_environment(dedup_spec)
+
+    assert not {
+        "UPSTAGE_API_KEY",
+        "UPSTAGE_BASE_URL",
+        "SOLAR_MODEL",
+    } & dedup_environment.keys()
