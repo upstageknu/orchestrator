@@ -21,7 +21,9 @@ A workflow runs its stages sequentially. Different workflows may run at the same
 - Workflows written by result-only integration modules are ignored when that marker is absent.
 - It passes report_id, trace_id, request_id, and agent_job_id to the Agent /invoke.
 - A successful Agent callback marks the exact claimed job as SUCCEEDED.
-- There is no retry. A failed Agent marks all later pending stages SKIPPED and the workflow FAILED.
+- There is no orchestrator retry. A filter or parser failure marks all later
+  stages SKIPPED. From fact_check onward, each stage runs after its predecessor
+  reaches SUCCEEDED or FAILED; a final_audit failure marks the workflow FAILED.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.
 - Git sync and Docker image build occur only at daemon startup, never per job. Repositories with local commits are not pulled over.
 
@@ -104,7 +106,12 @@ Every container receives --add-host host.docker.internal:host-gateway. Therefore
 
 ## Fact-check source repository
 
-Without an additional setting, the fact-check Agent can use its configured REPO_URL. To mount a local checked-out source tree instead, set:
+At daemon startup, the orchestrator ensures a full curl Git checkout exists at
+`source-repos/curl`. It clones or fast-forwards that checkout once per startup,
+then mounts it read-only into every fact_check container. Containers never clone
+the target repository themselves.
+
+To use an existing checkout instead, set:
 
 ~~~
 FACT_CHECK_REPO_HOST_PATH=/absolute/path/to/source/tree

@@ -262,6 +262,7 @@ class WorkflowDatabase:
                     JOIN pipeline AS failed_stage
                       ON failed_stage.agent_name = failed_job.agent_name
                     WHERE failed_job.status = 'FAILED'
+                      AND failed_job.agent_name IN ('filter', 'parser')
                       AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                 )
                 UPDATE workflow_agent_jobs AS child
@@ -303,6 +304,7 @@ class WorkflowDatabase:
                       FROM workflow_agent_jobs AS job
                       WHERE job.report_id = workflow.report_id
                         AND job.status = 'FAILED'
+                        AND job.agent_name IN ('filter', 'parser', 'final_audit')
                   )
                 '''
             )
@@ -359,7 +361,7 @@ class WorkflowDatabase:
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id
                                     AND parent.agent_name = 'fact_check'
-                                    AND parent.status = 'SUCCEEDED'
+                                    AND parent.status IN ('SUCCEEDED', 'FAILED')
                               )
                           )
                           OR (
@@ -368,7 +370,7 @@ class WorkflowDatabase:
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id
                                     AND parent.agent_name = 'dedup'
-                                    AND parent.status = 'SUCCEEDED'
+                                    AND parent.status IN ('SUCCEEDED', 'FAILED')
                               )
                           )
                           OR (
@@ -377,7 +379,7 @@ class WorkflowDatabase:
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id
                                     AND parent.agent_name = 'debate'
-                                    AND parent.status = 'SUCCEEDED'
+                                    AND parent.status IN ('SUCCEEDED', 'FAILED')
                               )
                           )
                       )
@@ -560,7 +562,47 @@ class DockerRuntime:
             return
         self._git(spec.repo_dir, "pull", "--ff-only")
 
+    def prepare_external_assets(self) -> None:
+        configured_path = os.getenv("FACT_CHECK_REPO_HOST_PATH")
+        source_path = (
+            Path(configured_path).expanduser().resolve()
+            if configured_path
+            else self.settings.root / "source-repos" / "curl"
+        )
+        source_url = os.getenv(
+            "FACT_CHECK_REPO_URL", "https://github.com/curl/curl.git"
+        )
+        if not source_path.exists():
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            LOG.info("cloning fact-check source %s into %s", source_url, source_path)
+            subprocess.run(
+                ["git", "clone", source_url, str(source_path)],
+                check=True,
+                text=True,
+            )
+        if not (source_path / ".git").is_dir():
+            raise RuntimeError(
+                f"FACT_CHECK_REPO_HOST_PATH is not a Git checkout: {source_path}"
+            )
+        if self.settings.startup_sync and not self._git(
+            source_path, "status", "--porcelain"
+        ):
+            self._git(source_path, "fetch", "origin", "--prune", "--tags", check=False)
+            upstream = self._git(
+                source_path,
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+                check=False,
+            )
+            if upstream:
+                self._git(source_path, "pull", "--ff-only")
+        os.environ["FACT_CHECK_REPO_HOST_PATH"] = str(source_path)
+        LOG.info("fact-check source ready at %s", source_path)
+
     def prepare_images(self) -> None:
+        self.prepare_external_assets()
         for spec in self.settings.agents.values():
             self._sync_repo(spec)
             revision = self._git(spec.repo_dir, "rev-parse", "--short=12", "HEAD")
@@ -690,19 +732,35 @@ class DockerRuntime:
         for spec in self.settings.agents.values():
             handle = self._launch(spec, warm=True)
             self.warm[spec.name] = handle
-            if self._wait_ready(handle):
-                LOG.info("%s warm container ready at %s", spec.name, handle.endpoint)
-            else:
-                LOG.warning("%s warm container is not ready yet", spec.name)
+            if not self._wait_ready(
+                handle, seconds=self.settings.request_timeout_seconds
+            ):
+                self.stop(handle)
+                raise RuntimeError(
+                    f"{spec.name} warm container did not become ready"
+                )
+            LOG.info("%s warm container ready at %s", spec.name, handle.endpoint)
 
     def acquire(self, agent_name: str) -> ContainerHandle:
         spec = self.settings.agents[agent_name]
         handle = self.warm.get(agent_name)
-        if handle and not handle.busy and self._health_status(handle) in {"ready", "up"}:
+        if handle is None:
+            raise RuntimeError(f"{agent_name} warm container is missing")
+        if not handle.busy:
+            if self._health_status(handle) not in {"ready", "up"} and not self._wait_ready(
+                handle, seconds=self.settings.request_timeout_seconds
+            ):
+                raise RuntimeError(
+                    f"{agent_name} warm container did not become ready"
+                )
             handle.busy = True
             return handle
+
+        # A replica is only needed when the existing warm container is busy.
         replica = self._launch(spec, warm=False)
-        if not self._wait_ready(replica):
+        if not self._wait_ready(
+            replica, seconds=self.settings.request_timeout_seconds
+        ):
             self.stop(replica)
             raise RuntimeError(f"{agent_name} replica did not become ready")
         replica.busy = True

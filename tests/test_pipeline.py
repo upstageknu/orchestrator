@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from orchestrator.app import (
@@ -121,3 +122,33 @@ def test_launch_passes_secrets_through_temporary_env_file(monkeypatch, tmp_path)
     assert "UPSTAGE_API_KEY=test-secret" in observed["env"]
     assert all("test-secret" not in argument for argument in observed["command"])
     assert not observed["env_path"].exists()
+
+
+def test_fact_check_source_defaults_to_managed_checkout(monkeypatch, tmp_path):
+    monkeypatch.delenv("FACT_CHECK_REPO_HOST_PATH", raising=False)
+    source_path = tmp_path / "source-repos" / "curl"
+    (source_path / ".git").mkdir(parents=True)
+    spec = AgentSpec(
+        name="fact_check",
+        repo_dir=tmp_path / "fact-check",
+        repo_url="git@example.invalid/fact-check.git",
+        internal_port=8000,
+    )
+    settings = Settings(
+        root=tmp_path,
+        database_url="postgresql://example.invalid/workflows",
+        api_base_url="http://127.0.0.1:8000",
+        container_api_base_url="http://host.docker.internal:8000",
+        docker_command=("docker",),
+        max_active_jobs=12,
+        poll_interval_seconds=1.0,
+        request_timeout_seconds=900.0,
+        startup_sync=False,
+        worker_id="test-worker",
+        agents={"fact_check": spec},
+    )
+
+    runtime = DockerRuntime(settings)
+    runtime.prepare_external_assets()
+
+    assert os.environ["FACT_CHECK_REPO_HOST_PATH"] == str(source_path)
