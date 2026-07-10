@@ -66,6 +66,12 @@ Create a temporary random sample before the frontend is ready:
 ./scripts/trigger_random_workflow.sh
 ~~~
 
+Submit all three temporary samples concurrently in a newly shuffled order:
+
+~~~
+./scripts/trigger_three_workflows.sh
+~~~
+
 The real frontend submits a completely new report, not one of the temporary
 samples. It should call `POST /upstageknu2607/reports` with:
 
