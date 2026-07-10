@@ -45,11 +45,44 @@ make install
 Fill `UPSTAGE_API_KEY` in `.env`. The same key, base URL, and Solar model are
 injected into every LLM-backed Agent container. Do not commit that file.
 
-Run the daemon:
+Run the daemon in terminal 1:
 
 ~~~
-make run
+./scripts/run_orchestrator.sh
 ~~~
+
+Watch one workflow in terminal 2:
+
+~~~
+./scripts/watch_workflow.sh RPT-20260710-A88BC02E
+~~~
+
+Create a temporary random sample before the frontend is ready:
+
+~~~
+./scripts/trigger_random_workflow.sh
+~~~
+
+The real frontend submits a completely new report, not one of the temporary
+samples. It should call `POST /upstageknu2607/db/workflows` with:
+
+~~~json
+{
+  "create_agent_jobs": true,
+  "metadata": {
+    "source": "frontend",
+    "dispatch_mode": "orchestrator"
+  },
+  "workflow": {
+    "input": {
+      "raw_report_txt": "new report text from the user"
+    }
+  }
+}
+~~~
+
+The API generates a new report_id when it is omitted. Result-only integration
+modules must omit dispatch_mode, so their stored outputs are never claimed.
 
 For one eligible Agent job only:
 
