@@ -206,7 +206,7 @@ class WorkflowDatabase:
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute(
                 '''
-                UPDATE workflow_agent_jobs
+                UPDATE workflow_agent_jobs AS job
                 SET status = 'FAILED',
                     completed_at = now(),
                     error = jsonb_build_object(
@@ -215,8 +215,11 @@ class WorkflowDatabase:
                     ),
                     result_code = '500',
                     result_message = 'orchestrator restart interrupted the job'
-                WHERE status = 'RUNNING'
-                RETURNING id, report_id, agent_name, trace_id, request_id
+                FROM workflow_jobs AS workflow
+                WHERE job.report_id = workflow.report_id
+                  AND job.status = 'RUNNING'
+                  AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
+                RETURNING job.id, job.report_id, job.agent_name, job.trace_id, job.request_id
                 '''
             )
             rows = cursor.fetchall()
@@ -253,9 +256,12 @@ class WorkflowDatabase:
                 failed AS (
                     SELECT failed_job.report_id, failed_stage.position AS failed_position
                     FROM workflow_agent_jobs AS failed_job
+                    JOIN workflow_jobs AS workflow
+                      ON workflow.report_id = failed_job.report_id
                     JOIN pipeline AS failed_stage
                       ON failed_stage.agent_name = failed_job.agent_name
                     WHERE failed_job.status = 'FAILED'
+                      AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                 )
                 UPDATE workflow_agent_jobs AS child
                 SET status = 'SKIPPED',
@@ -290,6 +296,7 @@ class WorkflowDatabase:
                     ),
                     completed_at = coalesce(completed_at, now())
                 WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
+                  AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                   AND EXISTS (
                       SELECT 1
                       FROM workflow_agent_jobs AS job
@@ -305,7 +312,13 @@ class WorkflowDatabase:
         request_id = f"req-{uuid.uuid4()}"
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute(
-                "SELECT count(*) AS count FROM workflow_agent_jobs WHERE status = 'RUNNING'"
+                '''
+                SELECT count(*) AS count
+                FROM workflow_agent_jobs AS job
+                JOIN workflow_jobs AS workflow ON workflow.report_id = job.report_id
+                WHERE job.status = 'RUNNING'
+                  AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
+                '''
             )
             if int(cursor.fetchone()["count"]) >= capacity:
                 return None
@@ -316,6 +329,7 @@ class WorkflowDatabase:
                     FROM workflow_agent_jobs AS job
                     JOIN workflow_jobs AS workflow ON workflow.report_id = job.report_id
                     WHERE job.status = 'PENDING'
+                      AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                       AND coalesce(workflow.workflow_status, 'RUNNING')
                           NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
                       AND (

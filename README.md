@@ -14,8 +14,11 @@ A workflow runs its stages sequentially. Different workflows may run at the same
 
 ## Behavior
 
-- The frontend creates workflows through POST /upstageknu2607/db/workflows with create_agent_jobs=true.
-- The daemon atomically claims one eligible workflow_agent_jobs row and changes it to RUNNING.
+- The frontend creates workflows through POST /upstageknu2607/db/workflows with
+  create_agent_jobs=true and metadata.dispatch_mode=orchestrator.
+- The daemon only manages workflows with metadata.dispatch_mode=orchestrator.
+  It atomically claims one eligible workflow_agent_jobs row and changes it to RUNNING.
+- Workflows written by result-only integration modules are ignored when that marker is absent.
 - It passes report_id, trace_id, request_id, and agent_job_id to the Agent /invoke.
 - A successful Agent callback marks the exact claimed job as SUCCEEDED.
 - There is no retry. A failed Agent marks all later pending stages SKIPPED and the workflow FAILED.
