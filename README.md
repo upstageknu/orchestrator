@@ -14,8 +14,7 @@ A workflow runs its stages sequentially. Different workflows may run at the same
 
 ## Behavior
 
-- The frontend creates workflows through POST /upstageknu2607/db/workflows with
-  create_agent_jobs=true and metadata.dispatch_mode=orchestrator.
+- The frontend submits new reports through POST /upstageknu2607/reports.
 - The daemon only manages workflows with metadata.dispatch_mode=orchestrator.
   It atomically claims one eligible workflow_agent_jobs row and changes it to RUNNING.
 - Workflows written by result-only integration modules are ignored when that marker is absent.
@@ -68,25 +67,17 @@ Create a temporary random sample before the frontend is ready:
 ~~~
 
 The real frontend submits a completely new report, not one of the temporary
-samples. It should call `POST /upstageknu2607/db/workflows` with:
+samples. It should call `POST /upstageknu2607/reports` with:
 
 ~~~json
 {
-  "create_agent_jobs": true,
-  "metadata": {
-    "source": "frontend",
-    "dispatch_mode": "orchestrator"
-  },
-  "workflow": {
-    "input": {
-      "raw_report_txt": "new report text from the user"
-    }
-  }
+  "raw_report_txt": "new report text from the user"
 }
 ~~~
 
-The API generates a new report_id when it is omitted. Result-only integration
-modules must omit dispatch_mode, so their stored outputs are never claimed.
+The API generates a new report_id and six queued Agent jobs. Result-only
+integration modules continue to use the internal DB API without dispatch_mode,
+so their stored outputs are never claimed.
 
 For one eligible Agent job only:
 

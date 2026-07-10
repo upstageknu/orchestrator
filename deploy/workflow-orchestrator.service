@@ -1,0 +1,21 @@
+[Unit]
+Description=Local Workflow Orchestrator
+Requires=docker.service fastapi.service
+After=network-online.target docker.service fastapi.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/orchestrator
+EnvironmentFile=/home/ubuntu/orchestrator/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/orchestrator/scripts/run_orchestrator.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
