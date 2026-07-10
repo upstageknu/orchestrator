@@ -9,6 +9,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import tomllib
 import uuid
@@ -630,10 +631,28 @@ class DockerRuntime:
                 command.extend(
                     ["--volume", f"{Path(source_path).resolve()}:/repo:ro"]
                 )
-        for key, value in sorted(self._agent_environment(spec).items()):
-            command.extend(["--env", f"{key}={value}"])
+        environment = self._agent_environment(spec)
+        for key, value in environment.items():
+            if "\n" in value or "\r" in value:
+                raise RuntimeError(f"{key} contains a newline and cannot be passed to Docker")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f"workflow-{spec.name}-",
+            suffix=".env",
+            delete=False,
+        ) as env_file:
+            env_file.writelines(
+                f"{key}={value}\n" for key, value in sorted(environment.items())
+            )
+            env_file_path = Path(env_file.name)
+        env_file_path.chmod(0o600)
+        command.extend(["--env-file", str(env_file_path)])
         command.append(spec.image_tag)
-        self._run(*command)
+        try:
+            self._run(*command)
+        finally:
+            env_file_path.unlink(missing_ok=True)
         template = (
             "{{(index (index .NetworkSettings.Ports \""
             f"{spec.internal_port}/tcp"

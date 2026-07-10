@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from orchestrator.app import (
     PIPELINE,
     AgentSpec,
@@ -77,3 +79,45 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
         "UPSTAGE_BASE_URL",
         "SOLAR_MODEL",
     } & dedup_environment.keys()
+
+
+def test_launch_passes_secrets_through_temporary_env_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-secret")
+    spec = AgentSpec(
+        name="filter",
+        repo_dir=tmp_path / "filter",
+        repo_url="git@example.invalid/filter.git",
+        internal_port=8000,
+        image_tag="local/filter:test",
+    )
+    settings = Settings(
+        root=tmp_path,
+        database_url="postgresql://example.invalid/workflows",
+        api_base_url="http://127.0.0.1:8000",
+        container_api_base_url="http://host.docker.internal:8000",
+        docker_command=("docker",),
+        max_active_jobs=12,
+        poll_interval_seconds=1.0,
+        request_timeout_seconds=900.0,
+        startup_sync=False,
+        worker_id="test-worker",
+        agents={"filter": spec},
+    )
+    runtime = DockerRuntime(settings)
+    observed = {}
+
+    def fake_run(*args, **kwargs):
+        if args[0] == "run":
+            env_path = Path(args[args.index("--env-file") + 1])
+            observed["command"] = args
+            observed["env_path"] = env_path
+            observed["env"] = env_path.read_text(encoding="utf-8")
+            return "container-id"
+        return "32770"
+
+    monkeypatch.setattr(runtime, "_run", fake_run)
+    runtime._launch(spec, warm=True)
+
+    assert "UPSTAGE_API_KEY=test-secret" in observed["env"]
+    assert all("test-secret" not in argument for argument in observed["command"])
+    assert not observed["env_path"].exists()
