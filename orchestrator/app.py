@@ -571,11 +571,9 @@ class DockerRuntime:
         names = {
             "UPSTAGE_API_KEY",
             "UPSTAGE_BASE_URL",
+            "SOLAR_MODEL",
             "DOCUMENT_PARSE_URL",
             "DOCUMENT_PARSE_MODEL",
-            "LLM_API_KEY",
-            "LLM_BASE_URL",
-            "LLM_MODEL",
             "ORCHESTRATOR_API_KEY",
             "REPO_PATH",
             "REPO_URL",

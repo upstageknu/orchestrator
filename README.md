@@ -2,6 +2,10 @@
 
 Python daemon that polls the workflow DB and invokes the six Agent Docker services.
 
+All LLM-backed stages use Upstage Solar Pro 3 (`solar-pro3`) through
+`https://api.upstage.ai/v1`. Parser Document Parse and dedup vector search are
+separate non-LLM APIs and keep their own model settings.
+
 ~~~
 filter -> parser -> fact_check -> dedup -> debate -> final_audit
 ~~~
@@ -35,7 +39,8 @@ cp .env.example .env
 make install
 ~~~
 
-Fill the API keys in .env. Do not commit that file.
+Fill `UPSTAGE_API_KEY` in `.env`. The same key, base URL, and Solar model are
+injected into every LLM-backed Agent container. Do not commit that file.
 
 Run the daemon:
 
@@ -75,12 +80,12 @@ Each cloned Agent repository is on orchestrator/integration-contract with a sepa
 
 | Agent | Commit |
 |---|---|
-| filter | 600cba4 |
-| parser | cb8e6cd |
-| fact_check | 81ea14a |
-| dedup | a60f511 |
-| debate | d9197a2 |
-| final_audit | 575c10c |
+| filter | 026a6ab |
+| parser | e2cfc9a |
+| fact_check | e79154a |
+| dedup | b0fa9bf |
+| debate | 4e3b8cb |
+| final_audit | 76fd119 |
 
 These commits are intended to be pushed from each nested repository as individual PRs later.
 
