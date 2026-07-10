@@ -3,7 +3,7 @@
 Python daemon that polls the workflow DB and invokes the six Agent Docker services.
 
 All LLM-backed stages use Upstage Solar Pro 3 (`solar-pro3`) through
-`https://api.upstage.ai/v1`. Parser Document Parse and dedup vector search are
+`https://api.upstage.ai/v1`. Filter Document Parse and dedup vector search are
 separate non-LLM APIs and keep their own model settings.
 
 ~~~
