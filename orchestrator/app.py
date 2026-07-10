@@ -254,6 +254,90 @@ class WorkflowDatabase:
             cursor.execute(
                 f'''
                 WITH pipeline(agent_name, position) AS (VALUES {pipeline_values}),
+                drop_stage AS (
+                    SELECT workflow.report_id,
+                           CASE
+                               WHEN EXISTS (
+                                   SELECT 1 FROM workflow_agent_jobs AS filter_job
+                                   WHERE filter_job.report_id = workflow.report_id
+                                     AND filter_job.agent_name = 'filter'
+                                     AND filter_job.status = 'SUCCEEDED'
+                               )
+                               AND jsonb_typeof(workflow.workflow #> '{{agent_results,bug_report_checker,confidence}}') = 'number'
+                               AND (workflow.workflow #>> '{{agent_results,bug_report_checker,confidence}}')::double precision < 0.6
+                               THEN 1
+                               WHEN EXISTS (
+                                   SELECT 1 FROM workflow_agent_jobs AS fact_job
+                                   WHERE fact_job.report_id = workflow.report_id
+                                     AND fact_job.agent_name = 'fact_check'
+                                     AND fact_job.status = 'SUCCEEDED'
+                               )
+                               AND (
+                                   EXISTS (
+                                       SELECT 1
+                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,library_function_check}}', '[]'::jsonb)) AS item
+                                       WHERE item -> 'exists' = 'false'::jsonb
+                                   )
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,commit_check}}', '[]'::jsonb)) AS item
+                                       WHERE item -> 'exists' = 'false'::jsonb
+                                   )
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,header_check}}', '[]'::jsonb)) AS item
+                                       WHERE item -> 'exists' = 'false'::jsonb
+                                   )
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,function_call_check}}', '[]'::jsonb)) AS item
+                                       WHERE item -> 'valid' = 'false'::jsonb
+                                   )
+                               )
+                               THEN 3
+                           END AS position
+                    FROM workflow_jobs AS workflow
+                    WHERE workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
+                      AND workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                ),
+                dropped AS (
+                    UPDATE workflow_jobs AS workflow
+                    SET workflow_status = 'DROPPED',
+                        workflow = jsonb_set(
+                            workflow,
+                            '{{workflow_status}}',
+                            to_jsonb('DROPPED'::text),
+                            true
+                        ),
+                        completed_at = coalesce(completed_at, now())
+                    FROM drop_stage
+                    WHERE workflow.report_id = drop_stage.report_id
+                      AND drop_stage.position IS NOT NULL
+                    RETURNING workflow.report_id, drop_stage.position
+                )
+                UPDATE workflow_agent_jobs AS child
+                SET status = 'SKIPPED',
+                    completed_at = now(),
+                    error = jsonb_build_object(
+                        'type', 'workflow_dropped',
+                        'message', 'workflow dropped by validation policy'
+                    ),
+                    result_code = 'DROPPED',
+                    result_message = 'skipped because workflow was dropped'
+                FROM pipeline AS child_stage
+                WHERE child.agent_name = child_stage.agent_name
+                  AND child.status = 'PENDING'
+                  AND EXISTS (
+                      SELECT 1 FROM dropped
+                      WHERE dropped.report_id = child.report_id
+                        AND dropped.position < child_stage.position
+                  )
+                '''
+            )
+            dropped_skipped = cursor.rowcount
+            cursor.execute(
+                f'''
+                WITH pipeline(agent_name, position) AS (VALUES {pipeline_values}),
                 failed AS (
                     SELECT failed_job.report_id, failed_stage.position AS failed_position
                     FROM workflow_agent_jobs AS failed_job
@@ -297,7 +381,7 @@ class WorkflowDatabase:
                         true
                     ),
                     completed_at = coalesce(completed_at, now())
-                WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
+                WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
                   AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                   AND EXISTS (
                       SELECT 1
@@ -308,7 +392,7 @@ class WorkflowDatabase:
                   )
                 '''
             )
-        return skipped
+        return skipped + dropped_skipped
 
     def claim_next_job(self, capacity: int) -> Job | None:
         trace_id = f"trace-{uuid.uuid4()}"
@@ -334,7 +418,43 @@ class WorkflowDatabase:
                     WHERE job.status = 'PENDING'
                       AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
                       AND coalesce(workflow.workflow_status, 'RUNNING')
-                          NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
+                          NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                      AND NOT (
+                          EXISTS (
+                              SELECT 1 FROM workflow_agent_jobs AS filter_job
+                              WHERE filter_job.report_id = workflow.report_id
+                                AND filter_job.agent_name = 'filter'
+                                AND filter_job.status = 'SUCCEEDED'
+                          )
+                          AND jsonb_typeof(workflow.workflow #> '{agent_results,bug_report_checker,confidence}') = 'number'
+                          AND (workflow.workflow #>> '{agent_results,bug_report_checker,confidence}')::double precision < 0.6
+                      )
+                      AND NOT (
+                          EXISTS (
+                              SELECT 1 FROM workflow_agent_jobs AS fact_job
+                              WHERE fact_job.report_id = workflow.report_id
+                                AND fact_job.agent_name = 'fact_check'
+                                AND fact_job.status = 'SUCCEEDED'
+                          )
+                          AND (
+                              EXISTS (
+                                  SELECT 1 FROM jsonb_array_elements(coalesce(workflow.workflow #> '{agent_results,fact_check,library_function_check}', '[]'::jsonb)) AS item
+                                  WHERE item -> 'exists' = 'false'::jsonb
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM jsonb_array_elements(coalesce(workflow.workflow #> '{agent_results,fact_check,commit_check}', '[]'::jsonb)) AS item
+                                  WHERE item -> 'exists' = 'false'::jsonb
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM jsonb_array_elements(coalesce(workflow.workflow #> '{agent_results,fact_check,header_check}', '[]'::jsonb)) AS item
+                                  WHERE item -> 'exists' = 'false'::jsonb
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM jsonb_array_elements(coalesce(workflow.workflow #> '{agent_results,fact_check,function_call_check}', '[]'::jsonb)) AS item
+                                  WHERE item -> 'valid' = 'false'::jsonb
+                              )
+                          )
+                      )
                       AND (
                           job.agent_name = 'filter'
                           OR (

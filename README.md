@@ -23,6 +23,10 @@ A workflow runs its stages sequentially. Different workflows may run at the same
 - There is no orchestrator retry. A filter or parser failure marks all later
   stages SKIPPED. From fact_check onward, each stage runs after its predecessor
   reaches SUCCEEDED or FAILED; a final_audit failure marks the workflow FAILED.
+- A successful filter result with confidence below 0.6 drops the workflow. A
+  successful fact_check result also drops it when any library function, commit,
+  or header has `exists=false`, or any function call has `valid=false`. Dropped
+  workflows use status `DROPPED` and all later pending stages become `SKIPPED`.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.
 - Git sync and Docker image build occur only at daemon startup, never per job. Repositories with local commits are not pulled over.
 
