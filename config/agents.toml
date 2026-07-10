@@ -1,0 +1,43 @@
+[runtime]
+# All six stages are sequential within one workflow. The active job limit applies
+# across every workflow and every Agent container.
+max_active_jobs = 12
+poll_interval_seconds = 1.0
+request_timeout_seconds = 900.0
+startup_sync = true
+
+[api]
+# Host process -> existing FastAPI DB API.
+base_url = "http://127.0.0.1:8000"
+# Agent Docker -> the same API. On Linux, docker run receives host-gateway below.
+container_base_url = "http://host.docker.internal:8000"
+
+[agents.filter]
+repo_dir = "agents/filter-agent"
+repo_url = "git@github.com:upstageknu/filter-agent.git"
+internal_port = 8000
+
+[agents.parser]
+repo_dir = "agents/parser-agent"
+repo_url = "git@github.com:upstageknu/parser-agent.git"
+internal_port = 8001
+
+[agents.fact_check]
+repo_dir = "agents/fact_check_agent"
+repo_url = "git@github.com:upstageknu/fact_check_agent.git"
+internal_port = 8000
+
+[agents.dedup]
+repo_dir = "agents/dedup-agent"
+repo_url = "git@github.com:upstageknu/dedup-agent.git"
+internal_port = 8000
+
+[agents.debate]
+repo_dir = "agents/debate_agent"
+repo_url = "git@github.com:upstageknu/debate_agent.git"
+internal_port = 8000
+
+[agents.final_audit]
+repo_dir = "agents/Audit-Agent"
+repo_url = "git@github.com:upstageknu/Audit-Agent.git"
+internal_port = 8000

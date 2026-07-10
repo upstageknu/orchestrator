@@ -1,0 +1,896 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import time
+import tomllib
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+
+PIPELINE = ("filter", "parser", "fact_check", "dedup", "debate", "final_audit")
+TERMINAL_STATUSES = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"}
+LOG = logging.getLogger("workflow_orchestrator")
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass
+class AgentSpec:
+    name: str
+    repo_dir: Path
+    repo_url: str
+    internal_port: int
+    image_tag: str = ""
+
+
+@dataclass(frozen=True)
+class Settings:
+    root: Path
+    database_url: str
+    api_base_url: str
+    container_api_base_url: str
+    docker_command: tuple[str, ...]
+    max_active_jobs: int
+    poll_interval_seconds: float
+    request_timeout_seconds: float
+    startup_sync: bool
+    worker_id: str
+    agents: dict[str, AgentSpec]
+
+    @classmethod
+    def load(cls, root: Path) -> "Settings":
+        load_dotenv(root / ".env")
+        with (root / "config" / "agents.toml").open("rb") as file:
+            data = tomllib.load(file)
+
+        runtime = data["runtime"]
+        api = data["api"]
+        agents: dict[str, AgentSpec] = {}
+        for name in PIPELINE:
+            item = data["agents"][name]
+            agents[name] = AgentSpec(
+                name=name,
+                repo_dir=root / item["repo_dir"],
+                repo_url=item["repo_url"],
+                internal_port=int(item["internal_port"]),
+            )
+
+        database_url = (
+            os.getenv("ORCHESTRATOR_WORKFLOW_DATABASE_URL")
+            or os.getenv("WORKFLOW_DATABASE_URL")
+            or "postgresql://bugbounty:bugbounty@localhost:5432/bugbounty_jobs"
+        )
+        docker_command = tuple(
+            shlex.split(os.getenv("ORCHESTRATOR_DOCKER_COMMAND", "sudo docker"))
+        )
+        if not docker_command:
+            raise RuntimeError("ORCHESTRATOR_DOCKER_COMMAND must not be empty")
+
+        return cls(
+            root=root,
+            database_url=database_url,
+            api_base_url=os.getenv("ORCHESTRATOR_API_BASE_URL", api["base_url"]).rstrip("/"),
+            container_api_base_url=os.getenv(
+                "ORCHESTRATOR_CONTAINER_API_BASE_URL", api["container_base_url"]
+            ).rstrip("/"),
+            docker_command=docker_command,
+            max_active_jobs=int(
+                os.getenv("ORCHESTRATOR_MAX_ACTIVE_JOBS", runtime["max_active_jobs"])
+            ),
+            poll_interval_seconds=float(
+                os.getenv("ORCHESTRATOR_POLL_INTERVAL", runtime["poll_interval_seconds"])
+            ),
+            request_timeout_seconds=float(
+                os.getenv(
+                    "ORCHESTRATOR_REQUEST_TIMEOUT",
+                    runtime["request_timeout_seconds"],
+                )
+            ),
+            startup_sync=env_flag(
+                "ORCHESTRATOR_STARTUP_SYNC", bool(runtime["startup_sync"])
+            ),
+            worker_id=os.getenv(
+                "ORCHESTRATOR_WORKER_ID",
+                f"{socket.gethostname()}-{os.getpid()}",
+            ),
+            agents=agents,
+        )
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    report_id: str
+    agent_name: str
+    trace_id: str
+    request_id: str
+
+
+class WorkflowDatabase:
+    lock_key = 7602607
+
+    def __init__(self, database_url: str, worker_id: str) -> None:
+        self.database_url = database_url
+        self.worker_id = worker_id
+        self._lock_connection: psycopg.Connection[Any] | None = None
+
+    def _connect(self) -> psycopg.Connection[Any]:
+        return psycopg.connect(self.database_url, row_factory=dict_row)
+
+    def acquire_single_worker_lock(self) -> None:
+        self._lock_connection = psycopg.connect(self.database_url)
+        with self._lock_connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_lock(%s)", (self.lock_key,))
+            if not cursor.fetchone()[0]:
+                self._lock_connection.close()
+                self._lock_connection = None
+                raise RuntimeError("another orchestrator already holds the workflow lock")
+
+    def release_single_worker_lock(self) -> None:
+        if self._lock_connection is None:
+            return
+        try:
+            with self._lock_connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", (self.lock_key,))
+        finally:
+            self._lock_connection.close()
+            self._lock_connection = None
+
+    def record_event(
+        self,
+        job: Job,
+        event_type: str,
+        message: str,
+        level: str = "INFO",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                '''
+                INSERT INTO workflow_events (
+                    report_id, agent_job_id, agent_name, source, level,
+                    event_type, message, payload, trace_id, request_id
+                )
+                VALUES (%s, %s, %s, 'orchestrator', %s, %s, %s, %s, %s, %s)
+                ''',
+                (
+                    job.report_id,
+                    job.id,
+                    job.agent_name,
+                    level,
+                    event_type,
+                    message,
+                    Jsonb(payload or {}),
+                    job.trace_id,
+                    job.request_id,
+                ),
+            )
+
+    def recover_orphaned_jobs(self) -> int:
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(
+                '''
+                UPDATE workflow_agent_jobs
+                SET status = 'FAILED',
+                    completed_at = now(),
+                    error = jsonb_build_object(
+                        'type', 'orchestrator_restart',
+                        'message', 'orchestrator restarted while job was RUNNING'
+                    ),
+                    result_code = '500',
+                    result_message = 'orchestrator restart interrupted the job'
+                WHERE status = 'RUNNING'
+                RETURNING id, report_id, agent_name, trace_id, request_id
+                '''
+            )
+            rows = cursor.fetchall()
+            for row in rows:
+                cursor.execute(
+                    '''
+                    INSERT INTO workflow_events (
+                        report_id, agent_job_id, agent_name, source, level,
+                        event_type, message, payload, trace_id, request_id
+                    )
+                    VALUES (%s, %s, %s, 'orchestrator', 'ERROR',
+                            'agent.orphaned', %s, %s, %s, %s)
+                    ''',
+                    (
+                        row["report_id"],
+                        row["id"],
+                        row["agent_name"],
+                        "job marked failed after orchestrator restart",
+                        Jsonb({"worker_id": self.worker_id}),
+                        row["trace_id"],
+                        row["request_id"],
+                    ),
+                )
+        return len(rows)
+
+    def reconcile_failures(self) -> int:
+        pipeline_values = ", ".join(
+            f"('{name}', {position})" for position, name in enumerate(PIPELINE, start=1)
+        )
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(
+                f'''
+                WITH pipeline(agent_name, position) AS (VALUES {pipeline_values}),
+                failed AS (
+                    SELECT failed_job.report_id, failed_stage.position AS failed_position
+                    FROM workflow_agent_jobs AS failed_job
+                    JOIN pipeline AS failed_stage
+                      ON failed_stage.agent_name = failed_job.agent_name
+                    WHERE failed_job.status = 'FAILED'
+                )
+                UPDATE workflow_agent_jobs AS child
+                SET status = 'SKIPPED',
+                    completed_at = now(),
+                    error = jsonb_build_object(
+                        'type', 'dependency_failed',
+                        'message', 'an earlier pipeline stage failed'
+                    ),
+                    result_code = 'SKIPPED',
+                    result_message = 'skipped because an earlier stage failed'
+                FROM pipeline AS child_stage
+                WHERE child.agent_name = child_stage.agent_name
+                  AND child.status = 'PENDING'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM failed
+                      WHERE failed.report_id = child.report_id
+                        AND failed.failed_position < child_stage.position
+                  )
+                '''
+            )
+            skipped = cursor.rowcount
+            cursor.execute(
+                '''
+                UPDATE workflow_jobs AS workflow
+                SET workflow_status = 'FAILED',
+                    workflow = jsonb_set(
+                        workflow,
+                        '{workflow_status}',
+                        to_jsonb('FAILED'::text),
+                        true
+                    ),
+                    completed_at = coalesce(completed_at, now())
+                WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
+                  AND EXISTS (
+                      SELECT 1
+                      FROM workflow_agent_jobs AS job
+                      WHERE job.report_id = workflow.report_id
+                        AND job.status = 'FAILED'
+                  )
+                '''
+            )
+        return skipped
+
+    def claim_next_job(self, capacity: int) -> Job | None:
+        trace_id = f"trace-{uuid.uuid4()}"
+        request_id = f"req-{uuid.uuid4()}"
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) AS count FROM workflow_agent_jobs WHERE status = 'RUNNING'"
+            )
+            if int(cursor.fetchone()["count"]) >= capacity:
+                return None
+
+            candidate_sql = '''
+                WITH candidate AS (
+                    SELECT job.id
+                    FROM workflow_agent_jobs AS job
+                    JOIN workflow_jobs AS workflow ON workflow.report_id = job.report_id
+                    WHERE job.status = 'PENDING'
+                      AND coalesce(workflow.workflow_status, 'RUNNING')
+                          NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
+                      AND (
+                          job.agent_name = 'filter'
+                          OR (
+                              job.agent_name = 'parser'
+                              AND EXISTS (
+                                  SELECT 1 FROM workflow_agent_jobs AS parent
+                                  WHERE parent.report_id = job.report_id
+                                    AND parent.agent_name = 'filter'
+                                    AND parent.status = 'SUCCEEDED'
+                              )
+                          )
+                          OR (
+                              job.agent_name = 'fact_check'
+                              AND EXISTS (
+                                  SELECT 1 FROM workflow_agent_jobs AS parent
+                                  WHERE parent.report_id = job.report_id
+                                    AND parent.agent_name = 'parser'
+                                    AND parent.status = 'SUCCEEDED'
+                              )
+                          )
+                          OR (
+                              job.agent_name = 'dedup'
+                              AND EXISTS (
+                                  SELECT 1 FROM workflow_agent_jobs AS parent
+                                  WHERE parent.report_id = job.report_id
+                                    AND parent.agent_name = 'fact_check'
+                                    AND parent.status = 'SUCCEEDED'
+                              )
+                          )
+                          OR (
+                              job.agent_name = 'debate'
+                              AND EXISTS (
+                                  SELECT 1 FROM workflow_agent_jobs AS parent
+                                  WHERE parent.report_id = job.report_id
+                                    AND parent.agent_name = 'dedup'
+                                    AND parent.status = 'SUCCEEDED'
+                              )
+                          )
+                          OR (
+                              job.agent_name = 'final_audit'
+                              AND EXISTS (
+                                  SELECT 1 FROM workflow_agent_jobs AS parent
+                                  WHERE parent.report_id = job.report_id
+                                    AND parent.agent_name = 'debate'
+                                    AND parent.status = 'SUCCEEDED'
+                              )
+                          )
+                      )
+                    ORDER BY job.queued_at, job.id
+                    FOR UPDATE OF job SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE workflow_agent_jobs AS job
+                SET status = 'RUNNING',
+                    started_at = coalesce(job.started_at, now()),
+                    trace_id = %s,
+                    request_id = %s,
+                    retry_count = 0,
+                    input = coalesce(job.input, '{}'::jsonb)
+                        || %s::jsonb
+                FROM candidate
+                WHERE job.id = candidate.id
+                RETURNING job.id, job.report_id, job.agent_name, job.trace_id, job.request_id
+            '''
+            cursor.execute(
+                candidate_sql,
+                (
+                    trace_id,
+                    request_id,
+                    Jsonb({"orchestrator": {"worker_id": self.worker_id}}),
+                ),
+            )
+
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            job = Job(
+                id=int(row["id"]),
+                report_id=str(row["report_id"]),
+                agent_name=str(row["agent_name"]),
+                trace_id=str(row["trace_id"]),
+                request_id=str(row["request_id"]),
+            )
+            cursor.execute(
+                '''
+                INSERT INTO workflow_events (
+                    report_id, agent_job_id, agent_name, source, level,
+                    event_type, message, payload, trace_id, request_id
+                )
+                VALUES (%s, %s, %s, 'orchestrator', 'INFO',
+                        'agent.claimed', 'job claimed for dispatch', %s, %s, %s)
+                ''',
+                (
+                    job.report_id,
+                    job.id,
+                    job.agent_name,
+                    Jsonb({"worker_id": self.worker_id}),
+                    job.trace_id,
+                    job.request_id,
+                ),
+            )
+            return job
+
+    def job_status(self, job_id: int) -> str | None:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM workflow_agent_jobs WHERE id = %s", (job_id,)
+            )
+            row = cursor.fetchone()
+        return None if row is None else str(row["status"])
+
+    def mark_failed(self, job: Job, reason: str, payload: dict[str, Any]) -> None:
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(
+                '''
+                UPDATE workflow_agent_jobs
+                SET status = 'FAILED',
+                    completed_at = now(),
+                    error = %s::jsonb,
+                    result_code = '500',
+                    result_message = %s
+                WHERE id = %s AND status = 'RUNNING'
+                ''',
+                (Jsonb(payload), reason, job.id),
+            )
+            if cursor.rowcount:
+                cursor.execute(
+                    '''
+                    INSERT INTO workflow_events (
+                        report_id, agent_job_id, agent_name, source, level,
+                        event_type, message, payload, trace_id, request_id
+                    )
+                    VALUES (%s, %s, %s, 'orchestrator', 'ERROR',
+                            'agent.error', %s, %s, %s, %s)
+                    ''',
+                    (
+                        job.report_id,
+                        job.id,
+                        job.agent_name,
+                        reason,
+                        Jsonb(payload),
+                        job.trace_id,
+                        job.request_id,
+                    ),
+                )
+
+
+@dataclass
+class ContainerHandle:
+    agent_name: str
+    container_name: str
+    endpoint: str
+    warm: bool
+    busy: bool = False
+
+
+class DockerRuntime:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.warm: dict[str, ContainerHandle] = {}
+        self.created: dict[str, ContainerHandle] = {}
+        self.sequence = 0
+
+    def _run(self, *args: str, check: bool = True) -> str:
+        command = [*self.settings.docker_command, *args]
+        result = subprocess.run(
+            command,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if check and result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(f"docker command failed: {' '.join(command)}: {detail}")
+        return result.stdout.strip()
+
+    def _git(self, repo: Path, *args: str, check: bool = True) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if check and result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+        return result.stdout.strip()
+
+    def _sync_repo(self, spec: AgentSpec) -> None:
+        if not spec.repo_dir.exists():
+            spec.repo_dir.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "clone", spec.repo_url, str(spec.repo_dir)],
+                check=True,
+                text=True,
+            )
+            return
+        if not self.settings.startup_sync:
+            return
+        if self._git(spec.repo_dir, "status", "--porcelain"):
+            LOG.info("%s has local changes; startup pull skipped", spec.name)
+            return
+        self._git(spec.repo_dir, "fetch", "origin", "--prune", check=False)
+        upstream = self._git(
+            spec.repo_dir,
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+            check=False,
+        )
+        if not upstream:
+            return
+        counts = self._git(
+            spec.repo_dir,
+            "rev-list",
+            "--left-right",
+            "--count",
+            "@{upstream}...HEAD",
+            check=False,
+        ).split()
+        if len(counts) == 2 and int(counts[1]) > 0:
+            LOG.info("%s is ahead of upstream; startup pull skipped", spec.name)
+            return
+        self._git(spec.repo_dir, "pull", "--ff-only")
+
+    def prepare_images(self) -> None:
+        for spec in self.settings.agents.values():
+            self._sync_repo(spec)
+            revision = self._git(spec.repo_dir, "rev-parse", "--short=12", "HEAD")
+            repository = spec.name.replace("_", "-")
+            spec.image_tag = f"local-workflow/{repository}:{revision}"
+            LOG.info("building %s from %s", spec.image_tag, spec.repo_dir)
+            self._run("build", "--tag", spec.image_tag, str(spec.repo_dir))
+
+    def _agent_environment(self, spec: AgentSpec) -> dict[str, str]:
+        env = {
+            "AGENT_NAME": spec.name,
+            "ORCHESTRATOR_BASE_URL": self.settings.container_api_base_url,
+            "PYTHONUNBUFFERED": "1",
+        }
+        if spec.name in {"filter", "parser"}:
+            env["HUB_BASE_URL"] = (
+                f"{self.settings.container_api_base_url}/upstageknu2607"
+            )
+        if spec.name == "dedup":
+            env["API_BASE_URL"] = self.settings.container_api_base_url
+        if spec.name in {"fact_check", "debate"}:
+            env["DATABASE_URL"] = self.settings.container_api_base_url
+        names = {
+            "UPSTAGE_API_KEY",
+            "UPSTAGE_BASE_URL",
+            "DOCUMENT_PARSE_URL",
+            "DOCUMENT_PARSE_MODEL",
+            "LLM_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "ORCHESTRATOR_API_KEY",
+            "REPO_PATH",
+            "REPO_URL",
+        }
+        for name in names:
+            value = os.getenv(name)
+            if value:
+                env[name] = value
+        if spec.name == "fact_check" and os.getenv("FACT_CHECK_REPO_HOST_PATH"):
+            env["REPO_PATH"] = "/repo"
+        return env
+
+    def _launch(self, spec: AgentSpec, warm: bool) -> ContainerHandle:
+        self.sequence += 1
+        role = "warm" if warm else "replica"
+        name = f"workflow-{spec.name.replace('_', '-')}-{role}-{self.sequence}"
+        command = [
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            name,
+            "--label",
+            "local.workflow.orchestrator=true",
+            "--label",
+            f"local.workflow.agent={spec.name}",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "--publish",
+            f"127.0.0.1::{spec.internal_port}",
+        ]
+        if spec.name == "fact_check":
+            source_path = os.getenv("FACT_CHECK_REPO_HOST_PATH")
+            if source_path:
+                command.extend(
+                    ["--volume", f"{Path(source_path).resolve()}:/repo:ro"]
+                )
+        for key, value in sorted(self._agent_environment(spec).items()):
+            command.extend(["--env", f"{key}={value}"])
+        command.append(spec.image_tag)
+        self._run(*command)
+        template = (
+            "{{(index (index .NetworkSettings.Ports \""
+            f"{spec.internal_port}/tcp"
+            "\") 0).HostPort}}"
+        )
+        host_port = self._run("inspect", "--format", template, name)
+        handle = ContainerHandle(
+            agent_name=spec.name,
+            container_name=name,
+            endpoint=f"http://127.0.0.1:{host_port}",
+            warm=warm,
+        )
+        self.created[name] = handle
+        return handle
+
+    def _health_status(self, handle: ContainerHandle) -> str:
+        try:
+            response = httpx.get(f"{handle.endpoint}/health", timeout=3.0)
+            if response.status_code != 200:
+                return ""
+            body = response.json()
+            return str(body.get("status", "")).strip().lower()
+        except (httpx.HTTPError, ValueError):
+            return ""
+
+    def _wait_ready(self, handle: ContainerHandle, seconds: float = 30.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self._health_status(handle) in {"ready", "up"}:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def start_warm_pool(self) -> None:
+        for spec in self.settings.agents.values():
+            handle = self._launch(spec, warm=True)
+            self.warm[spec.name] = handle
+            if self._wait_ready(handle):
+                LOG.info("%s warm container ready at %s", spec.name, handle.endpoint)
+            else:
+                LOG.warning("%s warm container is not ready yet", spec.name)
+
+    def acquire(self, agent_name: str) -> ContainerHandle:
+        spec = self.settings.agents[agent_name]
+        handle = self.warm.get(agent_name)
+        if handle and not handle.busy and self._health_status(handle) in {"ready", "up"}:
+            handle.busy = True
+            return handle
+        replica = self._launch(spec, warm=False)
+        if not self._wait_ready(replica):
+            self.stop(replica)
+            raise RuntimeError(f"{agent_name} replica did not become ready")
+        replica.busy = True
+        return replica
+
+    def release(self, handle: ContainerHandle) -> None:
+        handle.busy = False
+        if not handle.warm:
+            self.stop(handle)
+
+    def stop(self, handle: ContainerHandle) -> None:
+        self._run("stop", "--time", "10", handle.container_name, check=False)
+        self.created.pop(handle.container_name, None)
+
+    def shutdown(self) -> None:
+        for handle in list(self.created.values()):
+            self.stop(handle)
+
+
+class Orchestrator:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.database = WorkflowDatabase(settings.database_url, settings.worker_id)
+        self.runtime = DockerRuntime(settings)
+        self.stop_event = asyncio.Event()
+        self.tasks: set[asyncio.Task[None]] = set()
+
+    async def prepare(self) -> None:
+        await asyncio.to_thread(self.database.acquire_single_worker_lock)
+        orphaned = await asyncio.to_thread(self.database.recover_orphaned_jobs)
+        if orphaned:
+            LOG.warning("marked %s orphaned RUNNING jobs as FAILED", orphaned)
+        await asyncio.to_thread(self.database.reconcile_failures)
+        await asyncio.to_thread(self.runtime.prepare_images)
+        await asyncio.to_thread(self.runtime.start_warm_pool)
+
+    async def invoke_agent(
+        self, job: Job, handle: ContainerHandle
+    ) -> tuple[dict[str, Any], int]:
+        payload = {
+            "report_id": job.report_id,
+            "trace_id": job.trace_id,
+            "request_id": job.request_id,
+            "agent_job_id": job.id,
+        }
+        timeout = httpx.Timeout(self.settings.request_timeout_seconds)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(f"{handle.endpoint}/invoke", json=payload)
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        body.setdefault("status_code", response.status_code)
+        body.setdefault("message", f"{job.agent_name} returned HTTP {response.status_code}")
+        body.setdefault("output", None)
+        return body, response.status_code
+
+    @staticmethod
+    def output_for_agent(agent_name: str, output: Any) -> dict[str, Any] | None:
+        if not isinstance(output, dict):
+            return None
+        if agent_name == "fact_check" and isinstance(output.get("fact_check"), dict):
+            return output["fact_check"]
+        return output
+
+    async def record_fallback(
+        self,
+        job: Job,
+        handle: ContainerHandle | None,
+        envelope: dict[str, Any],
+        http_status: int | None,
+        duration_ms: int,
+    ) -> None:
+        raw_code = envelope.get("status_code", http_status or 500)
+        try:
+            status_code = int(raw_code)
+        except (TypeError, ValueError):
+            status_code = http_status or 500
+        output = self.output_for_agent(job.agent_name, envelope.get("output"))
+        succeeded = 200 <= status_code < 300
+        payload = {
+            "agent_job_id": job.id,
+            "status_code": status_code,
+            "message": str(envelope.get("message") or f"{job.agent_name} failed"),
+            "output": output if succeeded else None,
+            "error": envelope.get("error") if not succeeded else None,
+            "endpoint_url": None if handle is None else f"{handle.endpoint}/invoke",
+            "request_payload": {
+                "report_id": job.report_id,
+                "trace_id": job.trace_id,
+                "request_id": job.request_id,
+                "agent_job_id": job.id,
+            },
+            "response_payload": envelope,
+            "http_status": http_status,
+            "trace_id": job.trace_id,
+            "request_id": job.request_id,
+            "retry_count": 0,
+            "duration_ms": duration_ms,
+        }
+        path = (
+            f"/upstageknu2607/db/workflows/{job.report_id}"
+            f"/agents/{job.agent_name}/invocations"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.post(
+                    f"{self.settings.api_base_url}{path}", json=payload
+                )
+                response.raise_for_status()
+        except httpx.HTTPError as error:
+            reason = f"fallback invocation record failed: {error}"
+            await asyncio.to_thread(
+                self.database.mark_failed,
+                job,
+                reason,
+                {"type": error.__class__.__name__, "message": str(error)},
+            )
+
+    async def dispatch(self, job: Job) -> None:
+        started = time.perf_counter()
+        handle: ContainerHandle | None = None
+        try:
+            await asyncio.to_thread(
+                self.database.record_event,
+                job,
+                "agent.dispatch",
+                "dispatching Agent Docker invocation",
+                "INFO",
+                {"worker_id": self.settings.worker_id},
+            )
+            handle = await asyncio.to_thread(self.runtime.acquire, job.agent_name)
+            envelope, http_status = await self.invoke_agent(job, handle)
+            status = await asyncio.to_thread(self.database.job_status, job.id)
+            if status not in TERMINAL_STATUSES:
+                await self.record_fallback(
+                    job,
+                    handle,
+                    envelope,
+                    http_status,
+                    int((time.perf_counter() - started) * 1000),
+                )
+        except Exception as error:
+            envelope = {
+                "status_code": 500,
+                "message": f"{job.agent_name} dispatch failed: {error}",
+                "output": None,
+                "error": {"type": error.__class__.__name__, "message": str(error)},
+            }
+            await self.record_fallback(
+                job,
+                handle,
+                envelope,
+                None,
+                int((time.perf_counter() - started) * 1000),
+            )
+        finally:
+            if handle is not None:
+                await asyncio.to_thread(self.runtime.release, handle)
+            await asyncio.to_thread(self.database.reconcile_failures)
+
+    def _track(self, task: asyncio.Task[None]) -> None:
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def run(self, once: bool = False) -> None:
+        await self.prepare()
+        try:
+            while not self.stop_event.is_set():
+                await asyncio.to_thread(self.database.reconcile_failures)
+                job = await asyncio.to_thread(
+                    self.database.claim_next_job, self.settings.max_active_jobs
+                )
+                if job is None:
+                    if once:
+                        return
+                    await asyncio.sleep(self.settings.poll_interval_seconds)
+                    continue
+                LOG.info(
+                    "claimed job=%s report=%s agent=%s",
+                    job.id,
+                    job.report_id,
+                    job.agent_name,
+                )
+                self._track(asyncio.create_task(self.dispatch(job)))
+                if once:
+                    await asyncio.gather(*self.tasks)
+                    return
+        finally:
+            if self.tasks:
+                await asyncio.gather(*self.tasks, return_exceptions=True)
+            await asyncio.to_thread(self.runtime.shutdown)
+            await asyncio.to_thread(self.database.release_single_worker_lock)
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+
+
+async def run_main(once: bool) -> None:
+    root = Path(__file__).resolve().parents[1]
+    settings = Settings.load(root)
+    orchestrator = Orchestrator(settings)
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(signum, orchestrator.request_stop)
+        except NotImplementedError:
+            pass
+    await orchestrator.run(once=once)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Local Docker workflow orchestrator")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="claim and process at most one eligible workflow Agent job",
+    )
+    parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    asyncio.run(run_main(args.once))
