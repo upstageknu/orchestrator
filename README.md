@@ -51,11 +51,13 @@ Run the daemon in terminal 1:
 ./scripts/run_orchestrator.sh
 ~~~
 
-Watch one workflow in terminal 2:
+Watch all orchestrator workflows continuously in terminal 2:
 
 ~~~
-./scripts/watch_workflow.sh RPT-20260710-A88BC02E
+./scripts/watch_workflow.sh
 ~~~
+
+Pass a report ID only when you want to narrow the display to one workflow.
 
 Create a temporary random sample before the frontend is ready:
 
