@@ -80,7 +80,7 @@ Each cloned Agent repository is on orchestrator/integration-contract with a sepa
 | fact_check | 81ea14a |
 | dedup | a60f511 |
 | debate | d9197a2 |
-| final_audit | e005370 |
+| final_audit | 575c10c |
 
 These commits are intended to be pushed from each nested repository as individual PRs later.
 
