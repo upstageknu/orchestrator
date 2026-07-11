@@ -45,6 +45,11 @@ predictions and a ground-truth template under `results/<batch>`.
   or header has `exists=false`, or any function call has `valid=false`. Dropped
   workflows use status `DROPPED` and all later pending stages become `SKIPPED`.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.
+- Upstage keys form a global worker-slot pool. `UPSTAGE_API_KEY` is slot 1 and
+  `UPSTAGE_API_KEY_2` through `_4` are optional slots. Each key can run at most
+  one Agent job at a time, and effective concurrency is the smaller of the
+  configured job limit and the number of non-empty unique keys. Slot 1 uses the
+  warm containers; other slots launch temporary per-job replicas.
 - Git sync and Docker image build occur only at daemon startup, never per job.
   Startup fetches the origin default branch and fast-forwards only when the local
   HEAD is its ancestor. Dirty or diverged repositories keep their local HEAD and

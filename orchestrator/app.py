@@ -51,6 +51,17 @@ def env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def load_upstage_api_keys() -> tuple[str, ...]:
+    configured_keys = [
+        os.getenv("UPSTAGE_API_KEY", "").strip(),
+        *(os.getenv(f"UPSTAGE_API_KEY_{index}", "").strip() for index in range(2, 5)),
+    ]
+    keys = tuple(dict.fromkeys(key for key in configured_keys if key))
+    if not keys:
+        raise RuntimeError("at least one UPSTAGE_API_KEY slot must be configured")
+    return keys
+
+
 @dataclass
 class AgentSpec:
     name: str
@@ -73,6 +84,7 @@ class Settings:
     startup_sync: bool
     worker_id: str
     agents: dict[str, AgentSpec]
+    upstage_api_keys: tuple[str, ...]
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -103,6 +115,8 @@ class Settings:
         if not docker_command:
             raise RuntimeError("ORCHESTRATOR_DOCKER_COMMAND must not be empty")
 
+        upstage_api_keys = load_upstage_api_keys()
+
         return cls(
             root=root,
             database_url=database_url,
@@ -131,6 +145,7 @@ class Settings:
                 f"{socket.gethostname()}-{os.getpid()}",
             ),
             agents=agents,
+            upstage_api_keys=upstage_api_keys,
         )
 
 
@@ -693,7 +708,14 @@ class ContainerHandle:
     container_name: str
     endpoint: str
     warm: bool
+    key_slot: int
     busy: bool = False
+
+
+@dataclass(frozen=True)
+class KeySlot:
+    index: int
+    api_key: str
 
 
 class DockerRuntime:
@@ -846,7 +868,9 @@ class DockerRuntime:
             LOG.info("building %s from %s", spec.image_tag, spec.repo_dir)
             self._run("build", "--tag", spec.image_tag, str(spec.repo_dir))
 
-    def _agent_environment(self, spec: AgentSpec) -> dict[str, str]:
+    def _agent_environment(
+        self, spec: AgentSpec, upstage_api_key: str | None = None
+    ) -> dict[str, str]:
         env = {
             "AGENT_NAME": spec.name,
             "ORCHESTRATOR_BASE_URL": self.settings.container_api_base_url,
@@ -865,11 +889,13 @@ class DockerRuntime:
         if spec.name in {"filter", "parser", "fact_check", "debate", "final_audit"}:
             names.update(
                 {
-                    "UPSTAGE_API_KEY",
                     "UPSTAGE_BASE_URL",
                     "SOLAR_MODEL",
                 }
             )
+            if not upstage_api_key:
+                raise RuntimeError(f"{spec.name} requires an Upstage API key slot")
+            env["UPSTAGE_API_KEY"] = upstage_api_key
         if spec.name in {"filter", "parser"}:
             names.update({"DOCUMENT_PARSE_URL", "DOCUMENT_PARSE_MODEL"})
         if spec.name == "fact_check":
@@ -883,7 +909,13 @@ class DockerRuntime:
             env["REPO_PATH"] = "/repo"
         return env
 
-    def _launch(self, spec: AgentSpec, warm: bool) -> ContainerHandle:
+    def _launch(
+        self,
+        spec: AgentSpec,
+        warm: bool,
+        key_slot: int,
+        upstage_api_key: str,
+    ) -> ContainerHandle:
         self.sequence += 1
         role = "warm" if warm else "replica"
         name = f"workflow-{spec.name.replace('_', '-')}-{role}-{self.sequence}"
@@ -897,6 +929,8 @@ class DockerRuntime:
             "local.workflow.orchestrator=true",
             "--label",
             f"local.workflow.agent={spec.name}",
+            "--label",
+            f"local.workflow.key-slot={key_slot}",
             "--add-host",
             "host.docker.internal:host-gateway",
             "--publish",
@@ -908,7 +942,7 @@ class DockerRuntime:
                 command.extend(
                     ["--volume", f"{Path(source_path).resolve()}:/repo:ro"]
                 )
-        environment = self._agent_environment(spec)
+        environment = self._agent_environment(spec, upstage_api_key)
         for key, value in environment.items():
             if "\n" in value or "\r" in value:
                 raise RuntimeError(f"{key} contains a newline and cannot be passed to Docker")
@@ -941,6 +975,7 @@ class DockerRuntime:
             container_name=name,
             endpoint=f"http://127.0.0.1:{host_port}",
             warm=warm,
+            key_slot=key_slot,
         )
         self.created[name] = handle
         return handle
@@ -964,8 +999,14 @@ class DockerRuntime:
         return False
 
     def start_warm_pool(self) -> None:
+        primary_key = self.settings.upstage_api_keys[0]
         for spec in self.settings.agents.values():
-            handle = self._launch(spec, warm=True)
+            handle = self._launch(
+                spec,
+                warm=True,
+                key_slot=1,
+                upstage_api_key=primary_key,
+            )
             self.warm[spec.name] = handle
             if not self._wait_ready(
                 handle, seconds=self.settings.request_timeout_seconds
@@ -976,12 +1017,12 @@ class DockerRuntime:
                 )
             LOG.info("%s warm container ready at %s", spec.name, handle.endpoint)
 
-    def acquire(self, agent_name: str) -> ContainerHandle:
+    def acquire(self, agent_name: str, key_slot: KeySlot) -> ContainerHandle:
         spec = self.settings.agents[agent_name]
         handle = self.warm.get(agent_name)
         if handle is None:
             raise RuntimeError(f"{agent_name} warm container is missing")
-        if not handle.busy:
+        if handle.key_slot == key_slot.index and not handle.busy:
             if self._health_status(handle) not in {"ready", "up"} and not self._wait_ready(
                 handle, seconds=self.settings.request_timeout_seconds
             ):
@@ -991,8 +1032,13 @@ class DockerRuntime:
             handle.busy = True
             return handle
 
-        # A replica is only needed when the existing warm container is busy.
-        replica = self._launch(spec, warm=False)
+        # Slots other than the primary key use a temporary per-job replica.
+        replica = self._launch(
+            spec,
+            warm=False,
+            key_slot=key_slot.index,
+            upstage_api_key=key_slot.api_key,
+        )
         if not self._wait_ready(
             replica, seconds=self.settings.request_timeout_seconds
         ):
@@ -1022,6 +1068,9 @@ class Orchestrator:
         self.runtime = DockerRuntime(settings)
         self.stop_event = asyncio.Event()
         self.tasks: set[asyncio.Task[None]] = set()
+        self.key_slots: asyncio.Queue[KeySlot] = asyncio.Queue()
+        for index, api_key in enumerate(settings.upstage_api_keys, start=1):
+            self.key_slots.put_nowait(KeySlot(index=index, api_key=api_key))
 
     async def prepare(self) -> None:
         await asyncio.to_thread(self.database.acquire_single_worker_lock)
@@ -1120,16 +1169,29 @@ class Orchestrator:
     async def dispatch(self, job: Job) -> None:
         started = time.perf_counter()
         handle: ContainerHandle | None = None
+        key_slot: KeySlot | None = None
         try:
+            key_slot = await self.key_slots.get()
+            LOG.info(
+                "assigned key_slot=%s job=%s agent=%s",
+                key_slot.index,
+                job.id,
+                job.agent_name,
+            )
             await asyncio.to_thread(
                 self.database.record_event,
                 job,
                 "agent.dispatch",
                 "dispatching Agent Docker invocation",
                 "INFO",
-                {"worker_id": self.settings.worker_id},
+                {
+                    "worker_id": self.settings.worker_id,
+                    "key_slot": key_slot.index,
+                },
             )
-            handle = await asyncio.to_thread(self.runtime.acquire, job.agent_name)
+            handle = await asyncio.to_thread(
+                self.runtime.acquire, job.agent_name, key_slot
+            )
             envelope, http_status = await self.invoke_agent(job, handle)
             status = await asyncio.to_thread(self.database.job_status, job.id)
             if status not in TERMINAL_STATUSES:
@@ -1157,6 +1219,9 @@ class Orchestrator:
         finally:
             if handle is not None:
                 await asyncio.to_thread(self.runtime.release, handle)
+            if key_slot is not None:
+                self.key_slots.put_nowait(key_slot)
+                LOG.info("released key_slot=%s job=%s", key_slot.index, job.id)
             await asyncio.to_thread(self.database.reconcile_failures)
 
     def _track(self, task: asyncio.Task[None]) -> None:
@@ -1169,7 +1234,11 @@ class Orchestrator:
             while not self.stop_event.is_set():
                 await asyncio.to_thread(self.database.reconcile_failures)
                 job = await asyncio.to_thread(
-                    self.database.claim_next_job, self.settings.max_active_jobs
+                    self.database.claim_next_job,
+                    min(
+                        self.settings.max_active_jobs,
+                        len(self.settings.upstage_api_keys),
+                    ),
                 )
                 if job is None:
                     if once:

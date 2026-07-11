@@ -1,12 +1,15 @@
 import os
 from pathlib import Path
 
+import pytest
+
 from orchestrator.app import (
     PIPELINE,
     AgentSpec,
     DockerRuntime,
     Orchestrator,
     Settings,
+    load_upstage_api_keys,
 )
 
 
@@ -19,6 +22,28 @@ def test_pipeline_is_strictly_linear():
         "debate",
         "final_audit",
     )
+
+
+def test_upstage_key_pool_ignores_empty_and_duplicate_slots(monkeypatch):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "key-one")
+    monkeypatch.setenv("UPSTAGE_API_KEY_2", "key-two")
+    monkeypatch.setenv("UPSTAGE_API_KEY_3", "key-one")
+    monkeypatch.setenv("UPSTAGE_API_KEY_4", "")
+
+    assert load_upstage_api_keys() == ("key-one", "key-two")
+
+
+def test_upstage_key_pool_requires_at_least_one_key(monkeypatch):
+    for name in (
+        "UPSTAGE_API_KEY",
+        "UPSTAGE_API_KEY_2",
+        "UPSTAGE_API_KEY_3",
+        "UPSTAGE_API_KEY_4",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(RuntimeError, match="at least one"):
+        load_upstage_api_keys()
 
 
 def test_fact_check_fallback_uses_inner_result():
@@ -58,9 +83,10 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
         startup_sync=False,
         worker_id="test-worker",
         agents={"debate": spec},
+        upstage_api_keys=("upstage-key",),
     )
 
-    environment = DockerRuntime(settings)._agent_environment(spec)
+    environment = DockerRuntime(settings)._agent_environment(spec, "upstage-key")
 
     assert environment["UPSTAGE_API_KEY"] == "upstage-key"
     assert environment["UPSTAGE_BASE_URL"] == "https://api.upstage.ai/v1"
@@ -73,7 +99,9 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
         repo_url="git@example.invalid/dedup.git",
         internal_port=8000,
     )
-    dedup_environment = DockerRuntime(settings)._agent_environment(dedup_spec)
+    dedup_environment = DockerRuntime(settings)._agent_environment(
+        dedup_spec, "upstage-key"
+    )
 
     assert not {
         "UPSTAGE_API_KEY",
@@ -103,6 +131,7 @@ def test_launch_passes_secrets_through_temporary_env_file(monkeypatch, tmp_path)
         startup_sync=False,
         worker_id="test-worker",
         agents={"filter": spec},
+        upstage_api_keys=("test-secret",),
     )
     runtime = DockerRuntime(settings)
     observed = {}
@@ -117,9 +146,15 @@ def test_launch_passes_secrets_through_temporary_env_file(monkeypatch, tmp_path)
         return "32770"
 
     monkeypatch.setattr(runtime, "_run", fake_run)
-    runtime._launch(spec, warm=True)
+    handle = runtime._launch(
+        spec,
+        warm=True,
+        key_slot=1,
+        upstage_api_key="test-secret",
+    )
 
     assert "UPSTAGE_API_KEY=test-secret" in observed["env"]
+    assert handle.key_slot == 1
     assert all("test-secret" not in argument for argument in observed["command"])
     assert not observed["env_path"].exists()
 
@@ -146,6 +181,7 @@ def test_fact_check_source_defaults_to_managed_checkout(monkeypatch, tmp_path):
         startup_sync=False,
         worker_id="test-worker",
         agents={"fact_check": spec},
+        upstage_api_keys=("upstage-key",),
     )
 
     runtime = DockerRuntime(settings)
