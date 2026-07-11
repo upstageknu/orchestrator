@@ -54,7 +54,14 @@ def env_flag(name: str, default: bool) -> bool:
 def load_upstage_api_keys() -> tuple[str, ...]:
     configured_keys = [
         os.getenv("UPSTAGE_API_KEY", "").strip(),
-        *(os.getenv(f"UPSTAGE_API_KEY_{index}", "").strip() for index in range(2, 5)),
+        *(
+            (
+                os.getenv(f"UPSTAGE_API_KEY_{index}")
+                or os.getenv(f"UPSTAGE_API_KEY{index}")
+                or ""
+            ).strip()
+            for index in range(2, 5)
+        ),
     ]
     keys = tuple(dict.fromkeys(key for key in configured_keys if key))
     if not keys:

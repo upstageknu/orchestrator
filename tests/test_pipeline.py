@@ -33,12 +33,30 @@ def test_upstage_key_pool_ignores_empty_and_duplicate_slots(monkeypatch):
     assert load_upstage_api_keys() == ("key-one", "key-two")
 
 
+def test_upstage_key_pool_accepts_legacy_slot_names(monkeypatch):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "key-one")
+    monkeypatch.delenv("UPSTAGE_API_KEY_2", raising=False)
+    monkeypatch.setenv("UPSTAGE_API_KEY2", "key-two")
+    monkeypatch.setenv("UPSTAGE_API_KEY3", "key-three")
+    monkeypatch.setenv("UPSTAGE_API_KEY4", "key-four")
+
+    assert load_upstage_api_keys() == (
+        "key-one",
+        "key-two",
+        "key-three",
+        "key-four",
+    )
+
+
 def test_upstage_key_pool_requires_at_least_one_key(monkeypatch):
     for name in (
         "UPSTAGE_API_KEY",
         "UPSTAGE_API_KEY_2",
         "UPSTAGE_API_KEY_3",
         "UPSTAGE_API_KEY_4",
+        "UPSTAGE_API_KEY2",
+        "UPSTAGE_API_KEY3",
+        "UPSTAGE_API_KEY4",
     ):
         monkeypatch.delenv(name, raising=False)
 
