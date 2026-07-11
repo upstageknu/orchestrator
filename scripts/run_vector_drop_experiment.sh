@@ -76,10 +76,23 @@ status_counts() {
   psql "$WORKFLOW_DATABASE_URL" -X -A -t -F '|' -v ON_ERROR_STOP=1 -c "
     SELECT
       count(*),
-      count(*) FILTER (WHERE workflow_status IN ('COMPLETED','DROPPED','FAILED','CANCELLED')),
-      count(*) FILTER (WHERE workflow_status = 'COMPLETED'),
+      count(*) FILTER (WHERE NOT EXISTS (
+        SELECT 1 FROM workflow_agent_jobs pending_job
+        WHERE pending_job.report_id = workflow_jobs.report_id
+          AND pending_job.status NOT IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED')
+      )),
+      count(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM workflow_agent_jobs final_job
+        WHERE final_job.report_id = workflow_jobs.report_id
+          AND final_job.agent_name = 'final_audit'
+          AND final_job.status = 'SUCCEEDED'
+      )),
       count(*) FILTER (WHERE workflow_status = 'DROPPED'),
-      count(*) FILTER (WHERE workflow_status = 'FAILED')
+      count(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM workflow_agent_jobs failed_job
+        WHERE failed_job.report_id = workflow_jobs.report_id
+          AND failed_job.status = 'FAILED'
+      ))
     FROM workflow_jobs
     WHERE metadata ->> 'experiment_batch_id' = $(sql_literal "$BATCH_ID")
       AND metadata ->> 'experiment_mode' = $(sql_literal "$mode");
