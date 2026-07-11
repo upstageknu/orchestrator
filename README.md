@@ -28,7 +28,10 @@ A workflow runs its stages sequentially. Different workflows may run at the same
   or header has `exists=false`, or any function call has `valid=false`. Dropped
   workflows use status `DROPPED` and all later pending stages become `SKIPPED`.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.
-- Git sync and Docker image build occur only at daemon startup, never per job. Repositories with local commits are not pulled over.
+- Git sync and Docker image build occur only at daemon startup, never per job.
+  Startup fetches the origin default branch and fast-forwards only when the local
+  HEAD is its ancestor. Dirty or diverged repositories keep their local HEAD and
+  log a warning; the daemon never resets, force-pulls, or creates a merge commit.
 
 ## First setup
 

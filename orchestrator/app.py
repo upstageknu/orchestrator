@@ -659,28 +659,58 @@ class DockerRuntime:
             LOG.info("%s has local changes; startup pull skipped", spec.name)
             return
         self._git(spec.repo_dir, "fetch", "origin", "--prune", check=False)
-        upstream = self._git(
+        remote_head = self._git(
             spec.repo_dir,
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
+            "symbolic-ref",
+            "--short",
+            "refs/remotes/origin/HEAD",
             check=False,
         )
-        if not upstream:
+        if not remote_head:
+            for candidate in ("origin/main", "origin/master"):
+                if self._git(
+                    spec.repo_dir,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    candidate,
+                    check=False,
+                ):
+                    remote_head = candidate
+                    break
+        if not remote_head:
+            LOG.warning("%s has no discoverable origin default branch", spec.name)
             return
-        counts = self._git(
+
+        local_revision = self._git(spec.repo_dir, "rev-parse", "HEAD")
+        remote_revision = self._git(spec.repo_dir, "rev-parse", remote_head)
+        if local_revision == remote_revision:
+            LOG.info("%s already matches %s", spec.name, remote_head)
+            return
+
+        merge_base = self._git(
             spec.repo_dir,
-            "rev-list",
-            "--left-right",
-            "--count",
-            "@{upstream}...HEAD",
+            "merge-base",
+            "HEAD",
+            remote_head,
             check=False,
-        ).split()
-        if len(counts) == 2 and int(counts[1]) > 0:
-            LOG.info("%s is ahead of upstream; startup pull skipped", spec.name)
+        )
+        if merge_base != local_revision:
+            LOG.warning(
+                "%s cannot fast-forward to %s; keeping local HEAD %s",
+                spec.name,
+                remote_head,
+                local_revision[:12],
+            )
             return
-        self._git(spec.repo_dir, "pull", "--ff-only")
+        LOG.info(
+            "fast-forwarding %s from %s to %s (%s)",
+            spec.name,
+            local_revision[:12],
+            remote_revision[:12],
+            remote_head,
+        )
+        self._git(spec.repo_dir, "merge", "--ff-only", remote_head)
 
     def prepare_external_assets(self) -> None:
         configured_path = os.getenv("FACT_CHECK_REPO_HOST_PATH")
