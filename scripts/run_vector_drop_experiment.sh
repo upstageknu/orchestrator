@@ -42,10 +42,22 @@ if [[ "${#input_files[@]}" -ne 100 ]]; then
   exit 1
 fi
 
+read_input() {
+  local input_file="$1"
+  if [[ "$input_file" == *.json ]]; then
+    unzip -p "$ARCHIVE" "$input_file" | jq -er '.raw_input_text'
+  else
+    unzip -p "$ARCHIVE" "$input_file"
+  fi
+}
+
 for input_file in "${input_files[@]}"; do
-  if ! unzip -p "$ARCHIVE" "$input_file" |
-    jq -e 'type == "object" and (.raw_input_text | type == "string" and length > 0)' >/dev/null; then
-    echo "invalid raw_input_text in $input_file" >&2
+  if [[ "$input_file" != *.json && "$input_file" != *.txt ]]; then
+    echo "unsupported input file: $input_file" >&2
+    exit 1
+  fi
+  if [[ -z "$(read_input "$input_file")" ]]; then
+    echo "empty input text in $input_file" >&2
     exit 1
   fi
 done
@@ -85,7 +97,7 @@ submit_round() {
     local response
     local report_id
     printf -v case_id 'CASE-%03d' "$case_number"
-    raw_text="$(unzip -p "$ARCHIVE" "${input_files[$index]}" | jq -er '.raw_input_text')"
+    raw_text="$(read_input "${input_files[$index]}")"
     response="$(
       jq -n \
         --arg raw_report_txt "$raw_text" \

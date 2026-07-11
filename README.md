@@ -24,8 +24,10 @@ Run the paired 100-report vector-drop experiment (200 workflows total) with:
 ./scripts/run_vector_drop_experiment.sh /home/ubuntu/server_raw_inputs_100.zip
 ~~~
 
-The script runs `vector_drop_on` to completion before `vector_drop_off`, then
-writes per-case predictions and a ground-truth template under `results/<batch>`.
+The ZIP must contain exactly 100 non-empty `.txt` files with raw reports, or
+100 `.json` files containing `raw_input_text`. The script runs
+`vector_drop_on` to completion before `vector_drop_off`, then writes per-case
+predictions and a ground-truth template under `results/<batch>`.
 
 ## Behavior
 
