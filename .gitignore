@@ -6,3 +6,4 @@ __pycache__/
 agents/
 *.egg-info/
 source-repos/
+results/

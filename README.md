@@ -12,6 +12,21 @@ filter -> parser -> fact_check -> dedup -> debate -> final_audit
 
 A workflow runs its stages sequentially. Different workflows may run at the same time, but the total number of RUNNING Agent jobs is capped at 12.
 
+Experiment workflows may set `metadata.experiment_mode` to
+`vector_drop_on` or `vector_drop_off`. The on mode drops before debate when
+the best dedup semantic similarity is below `metadata.semantic_threshold`
+(default 0.70), including an empty candidate set. The off mode skips dedup and
+continues directly to debate. Normal workflows are unaffected.
+
+Run the paired 100-report vector-drop experiment (200 workflows total) with:
+
+~~~
+./scripts/run_vector_drop_experiment.sh /home/ubuntu/server_raw_inputs_100.zip
+~~~
+
+The script runs `vector_drop_on` to completion before `vector_drop_off`, then
+writes per-case predictions and a ground-truth template under `results/<batch>`.
+
 ## Behavior
 
 - The frontend submits new reports through POST /upstageknu2607/reports.

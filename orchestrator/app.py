@@ -252,6 +252,33 @@ class WorkflowDatabase:
         )
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute(
+                '''
+                UPDATE workflow_agent_jobs AS dedup
+                SET status = 'SKIPPED',
+                    completed_at = now(),
+                    error = jsonb_build_object(
+                        'type', 'experiment_vector_disabled',
+                        'message', 'vector DB disabled for experiment mode'
+                    ),
+                    result_code = 'SKIPPED',
+                    result_message = 'vector DB disabled for experiment mode'
+                FROM workflow_jobs AS workflow
+                WHERE dedup.report_id = workflow.report_id
+                  AND dedup.agent_name = 'dedup'
+                  AND dedup.status = 'PENDING'
+                  AND workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
+                  AND workflow.metadata ->> 'experiment_mode' = 'vector_drop_off'
+                  AND workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                  AND EXISTS (
+                      SELECT 1 FROM workflow_agent_jobs AS fact_job
+                      WHERE fact_job.report_id = workflow.report_id
+                        AND fact_job.agent_name = 'fact_check'
+                        AND fact_job.status IN ('SUCCEEDED', 'FAILED')
+                  )
+                '''
+            )
+            experiment_skipped = cursor.rowcount
+            cursor.execute(
                 f'''
                 WITH pipeline(agent_name, position) AS (VALUES {pipeline_values}),
                 drop_stage AS (
@@ -295,6 +322,34 @@ class WorkflowDatabase:
                                    )
                                )
                                THEN 3
+                               WHEN workflow.metadata ->> 'experiment_mode' = 'vector_drop_on'
+                               AND EXISTS (
+                                   SELECT 1 FROM workflow_agent_jobs AS dedup_job
+                                   WHERE dedup_job.report_id = workflow.report_id
+                                     AND dedup_job.agent_name = 'dedup'
+                                     AND dedup_job.status = 'SUCCEEDED'
+                               )
+                               AND coalesce(
+                                   (
+                                       SELECT max((item ->> 'semantic_similarity')::double precision)
+                                       FROM workflow_agent_jobs AS score_job
+                                       CROSS JOIN LATERAL jsonb_array_elements(
+                                           coalesce(
+                                               score_job.output #> '{{raw_dedup_response,agent_results,dedup,matches}}',
+                                               '[]'::jsonb
+                                           )
+                                       ) AS item
+                                       WHERE score_job.report_id = workflow.report_id
+                                         AND score_job.agent_name = 'dedup'
+                                         AND score_job.status = 'SUCCEEDED'
+                                         AND jsonb_typeof(item -> 'semantic_similarity') = 'number'
+                                   ),
+                                   -1.0
+                               ) < coalesce(
+                                   nullif(workflow.metadata ->> 'semantic_threshold', '')::double precision,
+                                   0.70
+                               )
+                               THEN 4
                            END AS position
                     FROM workflow_jobs AS workflow
                     WHERE workflow.metadata ->> 'dispatch_mode' = 'orchestrator'
@@ -392,7 +447,7 @@ class WorkflowDatabase:
                   )
                 '''
             )
-        return skipped + dropped_skipped
+        return skipped + dropped_skipped + experiment_skipped
 
     def claim_next_job(self, capacity: int) -> Job | None:
         trace_id = f"trace-{uuid.uuid4()}"
@@ -455,6 +510,35 @@ class WorkflowDatabase:
                               )
                           )
                       )
+                      AND NOT (
+                          workflow.metadata ->> 'experiment_mode' = 'vector_drop_on'
+                          AND EXISTS (
+                              SELECT 1 FROM workflow_agent_jobs AS dedup_job
+                              WHERE dedup_job.report_id = workflow.report_id
+                                AND dedup_job.agent_name = 'dedup'
+                                AND dedup_job.status = 'SUCCEEDED'
+                          )
+                          AND coalesce(
+                              (
+                                  SELECT max((item ->> 'semantic_similarity')::double precision)
+                                  FROM workflow_agent_jobs AS score_job
+                                  CROSS JOIN LATERAL jsonb_array_elements(
+                                      coalesce(
+                                          score_job.output #> '{raw_dedup_response,agent_results,dedup,matches}',
+                                          '[]'::jsonb
+                                      )
+                                  ) AS item
+                                  WHERE score_job.report_id = workflow.report_id
+                                    AND score_job.agent_name = 'dedup'
+                                    AND score_job.status = 'SUCCEEDED'
+                                    AND jsonb_typeof(item -> 'semantic_similarity') = 'number'
+                              ),
+                              -1.0
+                          ) < coalesce(
+                              nullif(workflow.metadata ->> 'semantic_threshold', '')::double precision,
+                              0.70
+                          )
+                      )
                       AND (
                           job.agent_name = 'filter'
                           OR (
@@ -477,6 +561,7 @@ class WorkflowDatabase:
                           )
                           OR (
                               job.agent_name = 'dedup'
+                              AND coalesce(workflow.metadata ->> 'experiment_mode', '') <> 'vector_drop_off'
                               AND EXISTS (
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id
@@ -490,7 +575,7 @@ class WorkflowDatabase:
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id
                                     AND parent.agent_name = 'dedup'
-                                    AND parent.status IN ('SUCCEEDED', 'FAILED')
+                                    AND parent.status IN ('SUCCEEDED', 'FAILED', 'SKIPPED')
                               )
                           )
                           OR (
