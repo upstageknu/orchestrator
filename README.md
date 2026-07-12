@@ -89,12 +89,6 @@ Watch all orchestrator workflows continuously in terminal 2:
 
 Pass a report ID only when you want to narrow the display to one workflow.
 
-Create a temporary random sample before the frontend is ready:
-
-~~~
-./scripts/trigger_random_workflow.sh
-~~~
-
 Submit all three temporary samples concurrently in a newly shuffled order:
 
 ~~~
@@ -102,7 +96,7 @@ Submit all three temporary samples concurrently in a newly shuffled order:
 ~~~
 
 The real frontend submits a completely new report, not one of the temporary
-samples. It should call `POST /upstageknu2607/reports` with:
+samples. It should call `POST /api/reports` with:
 
 ~~~json
 {
