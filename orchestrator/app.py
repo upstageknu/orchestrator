@@ -1153,6 +1153,7 @@ class Orchestrator:
             "request_id": job.request_id,
             "retry_count": 0,
             "duration_ms": duration_ms,
+            "token_usage": envelope.get("token_usage") or {},
         }
         path = (
             f"/upstageknu2607/db/workflows/{job.report_id}"
