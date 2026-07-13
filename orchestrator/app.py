@@ -25,7 +25,7 @@ from psycopg.types.json import Jsonb
 
 PIPELINE = ("filter", "parser", "fact_check", "dedup", "debate", "final_audit")
 TERMINAL_STATUSES = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"}
-SEMANTIC_DROP_THRESHOLD = 0.80
+SEMANTIC_DROP_THRESHOLD = 0.95
 LOG = logging.getLogger("workflow_orchestrator")
 
 
@@ -587,7 +587,7 @@ class WorkflowDatabase:
                                     AND score_job.status = 'SUCCEEDED'
                               ),
                               -1.0
-                          ) >= 0.80
+                          ) >= %s
                       )
                       AND (
                           job.agent_name = 'filter'
@@ -659,6 +659,7 @@ class WorkflowDatabase:
             cursor.execute(
                 candidate_sql,
                 (
+                    SEMANTIC_DROP_THRESHOLD,
                     trace_id,
                     request_id,
                     Jsonb({"orchestrator": {"worker_id": self.worker_id}}),
