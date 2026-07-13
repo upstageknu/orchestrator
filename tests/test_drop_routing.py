@@ -71,7 +71,7 @@ def database_with_cursor(cursor: FakeCursor) -> WorkflowDatabase:
 
 
 def test_drop_skips_ordinary_children_but_keeps_final_audit_pending() -> None:
-    assert SEMANTIC_DROP_THRESHOLD == 0.95
+    assert SEMANTIC_DROP_THRESHOLD == 0.90
     cursor = FakeCursor()
     database = database_with_cursor(cursor)
 
@@ -80,7 +80,7 @@ def test_drop_skips_ordinary_children_but_keeps_final_audit_pending() -> None:
     drop_sql = next(sql for sql in cursor.queries if "workflow_dropped" in sql)
     assert "completed_at = NULL" in drop_sql
     assert "child.agent_name <> 'final_audit'" in drop_sql
-    assert "best.score >= 0.95" in drop_sql
+    assert "best.score >= 0.9" in drop_sql
     assert "semantic_similarity_threshold_met" in drop_sql
     assert "best_match" in drop_sql
     assert "workflow.dropped" in drop_sql
