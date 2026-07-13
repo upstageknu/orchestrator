@@ -914,6 +914,10 @@ class DockerRuntime:
                 env[name] = value
         if spec.name == "fact_check" and os.getenv("FACT_CHECK_REPO_HOST_PATH"):
             env["REPO_PATH"] = "/repo"
+        if spec.name == "fact_check":
+            # The nested PoC container is created by the host Docker daemon. Its
+            # bind sources must exist at the same absolute path on host and agent.
+            env["POC_WORK_ROOT"] = str((self.settings.root / "poc-runs").resolve())
         return env
 
     def _launch(
@@ -949,6 +953,21 @@ class DockerRuntime:
                 command.extend(
                     ["--volume", f"{Path(source_path).resolve()}:/repo:ro"]
                 )
+            docker_socket = Path("/var/run/docker.sock")
+            if not docker_socket.exists():
+                raise RuntimeError(
+                    "fact_check PoC execution requires /var/run/docker.sock"
+                )
+            poc_work_root = (self.settings.root / "poc-runs").resolve()
+            poc_work_root.mkdir(parents=True, exist_ok=True)
+            command.extend(
+                [
+                    "--volume",
+                    "/var/run/docker.sock:/var/run/docker.sock",
+                    "--volume",
+                    f"{poc_work_root}:{poc_work_root}",
+                ]
+            )
         environment = self._agent_environment(spec, upstage_api_key)
         for key, value in environment.items():
             if "\n" in value or "\r" in value:
