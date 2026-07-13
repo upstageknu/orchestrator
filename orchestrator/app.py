@@ -312,55 +312,80 @@ class WorkflowDatabase:
                     WHERE score IS NOT NULL
                     ORDER BY report_id, score DESC
                 ),
-                drop_stage AS (
-                    SELECT workflow.report_id,
-                           CASE
-                               WHEN EXISTS (
-                                   SELECT 1 FROM workflow_agent_jobs AS filter_job
-                                   WHERE filter_job.report_id = workflow.report_id
-                                     AND filter_job.agent_name = 'filter'
-                                     AND filter_job.status = 'SUCCEEDED'
-                               )
-                               AND jsonb_typeof(workflow.workflow #> '{{agent_results,bug_report_checker,confidence}}') = 'number'
-                               AND (workflow.workflow #>> '{{agent_results,bug_report_checker,confidence}}')::double precision < 0.6
-                               THEN 1
-                               WHEN EXISTS (
-                                   SELECT 1 FROM workflow_agent_jobs AS fact_job
-                                   WHERE fact_job.report_id = workflow.report_id
-                                     AND fact_job.agent_name = 'fact_check'
-                                     AND fact_job.status = 'SUCCEEDED'
-                               )
-                               AND (
-                                   EXISTS (
-                                       SELECT 1
-                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,library_function_check}}', '[]'::jsonb)) AS item
-                                       WHERE item -> 'exists' = 'false'::jsonb
-                                   )
-                                   OR EXISTS (
-                                       SELECT 1
-                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,commit_check}}', '[]'::jsonb)) AS item
-                                       WHERE item -> 'exists' = 'false'::jsonb
-                                   )
-                                   OR EXISTS (
-                                       SELECT 1
-                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,header_check}}', '[]'::jsonb)) AS item
-                                       WHERE item -> 'exists' = 'false'::jsonb
-                                   )
-                                   OR EXISTS (
-                                       SELECT 1
-                                       FROM jsonb_array_elements(coalesce(workflow.workflow #> '{{agent_results,fact_check,function_call_check}}', '[]'::jsonb)) AS item
-                                       WHERE item -> 'valid' = 'false'::jsonb
-                                   )
-                               )
-                               THEN 3
-                               WHEN best.score >= {SEMANTIC_DROP_THRESHOLD}
-                               THEN 4
-                           END AS position,
+                drop_candidates AS (
+                    SELECT workflow.report_id, 1 AS position,
+                           NULL::jsonb AS best_match,
+                           NULL::double precision AS best_similarity
+                    FROM workflow_jobs AS workflow
+                    WHERE workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                      AND EXISTS (
+                          SELECT 1 FROM workflow_agent_jobs AS filter_job
+                          WHERE filter_job.report_id = workflow.report_id
+                            AND filter_job.agent_name = 'filter'
+                            AND filter_job.status = 'SUCCEEDED'
+                      )
+                      AND jsonb_typeof(workflow.workflow #> '{{agent_results,bug_report_checker,confidence}}') = 'number'
+                      AND (workflow.workflow #>> '{{agent_results,bug_report_checker,confidence}}')::double precision < 0.6
+
+                    UNION ALL
+
+                    SELECT workflow.report_id, 3 AS position,
+                           NULL::jsonb AS best_match,
+                           NULL::double precision AS best_similarity
+                    FROM workflow_jobs AS workflow
+                    WHERE workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                      AND EXISTS (
+                          SELECT 1 FROM workflow_agent_jobs AS fact_job
+                          WHERE fact_job.report_id = workflow.report_id
+                            AND fact_job.agent_name = 'fact_check'
+                            AND fact_job.status = 'SUCCEEDED'
+                      )
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(
+                                  CASE WHEN jsonb_typeof(workflow.workflow #> '{{agent_results,fact_check,library_function_check}}') = 'array'
+                                       THEN workflow.workflow #> '{{agent_results,fact_check,library_function_check}}'
+                                       ELSE '[]'::jsonb END
+                              ) AS item WHERE item -> 'exists' = 'false'::jsonb
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(
+                                  CASE WHEN jsonb_typeof(workflow.workflow #> '{{agent_results,fact_check,commit_check}}') = 'array'
+                                       THEN workflow.workflow #> '{{agent_results,fact_check,commit_check}}'
+                                       ELSE '[]'::jsonb END
+                              ) AS item WHERE item -> 'exists' = 'false'::jsonb
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(
+                                  CASE WHEN jsonb_typeof(workflow.workflow #> '{{agent_results,fact_check,header_check}}') = 'array'
+                                       THEN workflow.workflow #> '{{agent_results,fact_check,header_check}}'
+                                       ELSE '[]'::jsonb END
+                              ) AS item WHERE item -> 'exists' = 'false'::jsonb
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(
+                                  CASE WHEN jsonb_typeof(workflow.workflow #> '{{agent_results,fact_check,function_call_check}}') = 'array'
+                                       THEN workflow.workflow #> '{{agent_results,fact_check,function_call_check}}'
+                                       ELSE '[]'::jsonb END
+                              ) AS item WHERE item -> 'valid' = 'false'::jsonb
+                          )
+                      )
+
+                    UNION ALL
+
+                    SELECT workflow.report_id, 4 AS position,
                            best.item AS best_match,
                            best.score AS best_similarity
                     FROM workflow_jobs AS workflow
-                    LEFT JOIN best_dedup_match AS best ON best.report_id = workflow.report_id
+                    JOIN best_dedup_match AS best ON best.report_id = workflow.report_id
                     WHERE workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                      AND best.score >= {SEMANTIC_DROP_THRESHOLD}
+                ),
+                drop_stage AS (
+                    SELECT DISTINCT ON (report_id)
+                           report_id, position, best_match, best_similarity
+                    FROM drop_candidates
+                    ORDER BY report_id, position
                 ),
                 drop_decision AS (
                     SELECT report_id,

@@ -84,6 +84,9 @@ def test_drop_skips_ordinary_children_but_keeps_final_audit_pending() -> None:
     assert "semantic_similarity_threshold_met" in drop_sql
     assert "best_match" in drop_sql
     assert "workflow.dropped" in drop_sql
+    assert "drop_candidates AS" in drop_sql
+    assert "UNION ALL" in drop_sql
+    assert "ORDER BY report_id, position" in drop_sql
     assert "experiment_mode" not in drop_sql
 
 
