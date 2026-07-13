@@ -33,7 +33,7 @@ the number of unique configured Upstage API keys.
 - A successful filter result with confidence below 0.6 drops the workflow. A
   successful fact_check result also drops it when any library function, commit,
   or header has `exists=false`, or any function call has `valid=false`. After
-  dedup succeeds, a best semantic similarity of 0.90 or greater also drops the
+  dedup succeeds, a best semantic similarity of 0.95 or greater also drops the
   workflow and records the matched report ID, title, URL, and score. Dropped
   workflows use status `DROPPED`; ordinary later stages become `SKIPPED`, then
   `final_audit` still runs. A successful audit preserves `DROPPED`.

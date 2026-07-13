@@ -25,7 +25,7 @@ from psycopg.types.json import Jsonb
 
 PIPELINE = ("filter", "parser", "fact_check", "dedup", "debate", "final_audit")
 TERMINAL_STATUSES = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"}
-SEMANTIC_DROP_THRESHOLD = 0.90
+SEMANTIC_DROP_THRESHOLD = 0.95
 LOG = logging.getLogger("workflow_orchestrator")
 
 
