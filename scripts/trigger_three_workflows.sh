@@ -24,7 +24,7 @@ submit_case() {
       -X POST \
       -H 'Content-Type: application/json' \
       --data-binary @- \
-      "${API_BASE_URL}/upstageknu2607/reports" >"$result_file"
+      "${API_BASE_URL}/api/reports" >"$result_file"
 }
 
 pids=()

@@ -10,8 +10,8 @@ if [[ ! -x .venv/bin/workflow-orchestrator ]]; then
 fi
 
 API_BASE_URL="${ORCHESTRATOR_API_BASE_URL:-http://127.0.0.1:8000}"
-if ! curl -fsS "${API_BASE_URL}/upstageknu2607/db/health" >/dev/null; then
-  echo "FastAPI DB endpoint is not ready: ${API_BASE_URL}" >&2
+if ! curl -fsS "${API_BASE_URL}/api/health" >/dev/null; then
+  echo "FastAPI endpoint is not ready: ${API_BASE_URL}/api/health" >&2
   exit 1
 fi
 

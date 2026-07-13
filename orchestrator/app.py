@@ -906,7 +906,7 @@ class DockerRuntime:
         if spec.name in {"filter", "parser"}:
             names.update({"DOCUMENT_PARSE_URL", "DOCUMENT_PARSE_MODEL"})
         if spec.name == "fact_check":
-            names.update({"REPO_PATH", "REPO_URL"})
+            names.update({"REPO_PATH", "REPO_URL", "POC_LLM_TIMEOUT_SECONDS"})
 
         for name in names:
             value = os.getenv(name)
@@ -1175,7 +1175,7 @@ class Orchestrator:
             "token_usage": envelope.get("token_usage") or {},
         }
         path = (
-            f"/upstageknu2607/db/workflows/{job.report_id}"
+            f"/api/workflows/{job.report_id}"
             f"/agents/{job.agent_name}/invocations"
         )
         try:

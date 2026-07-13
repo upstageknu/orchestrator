@@ -1,7 +1,7 @@
 PYTHON ?= python3
 VENV ?= .venv
 
-.PHONY: install run once test
+.PHONY: install run once test doctor
 
 install:
 	$(PYTHON) -m venv $(VENV)
@@ -16,3 +16,6 @@ once:
 
 test:
 	$(VENV)/bin/pytest -q
+
+doctor:
+	./scripts/doctor.sh

@@ -128,6 +128,35 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
     } & dedup_environment.keys()
 
 
+def test_fact_check_environment_includes_poc_timeout(monkeypatch, tmp_path):
+    monkeypatch.setenv("POC_LLM_TIMEOUT_SECONDS", "45")
+    spec = AgentSpec(
+        name="fact_check",
+        repo_dir=tmp_path / "fact-check",
+        repo_url="git@example.invalid/fact-check.git",
+        internal_port=8000,
+    )
+    settings = Settings(
+        root=tmp_path,
+        database_url="postgresql://example.invalid/workflows",
+        api_base_url="http://127.0.0.1:8000",
+        container_api_base_url="http://host.docker.internal:8000",
+        docker_command=("docker",),
+        max_active_jobs=12,
+        poll_interval_seconds=1.0,
+        request_timeout_seconds=900.0,
+        startup_sync=False,
+        worker_id="test-worker",
+        agents={"fact_check": spec},
+        upstage_api_keys=("upstage-key",),
+    )
+
+    environment = DockerRuntime(settings)._agent_environment(spec, "upstage-key")
+
+    assert environment["POC_LLM_TIMEOUT_SECONDS"] == "45"
+    assert environment["POC_WORK_ROOT"] == str((tmp_path / "poc-runs").resolve())
+
+
 def test_launch_passes_secrets_through_temporary_env_file(monkeypatch, tmp_path):
     monkeypatch.setenv("UPSTAGE_API_KEY", "test-secret")
     spec = AgentSpec(

@@ -9,7 +9,7 @@ fi
 REPORT_ID="${1:-}"
 API_BASE_URL="${ORCHESTRATOR_API_BASE_URL:-http://127.0.0.1:8000}"
 INTERVAL_SECONDS="${WATCH_INTERVAL_SECONDS:-2}"
-WORKFLOWS_URL="${API_BASE_URL}/upstageknu2607/db/workflows"
+WORKFLOWS_URL="${API_BASE_URL}/api/workflows"
 
 while true; do
   if [[ -t 1 ]]; then

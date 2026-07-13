@@ -1,16 +1,24 @@
 # Local Workflow Orchestrator
 
-Python daemon that polls the workflow DB and invokes the six Agent Docker services.
+Python daemon that polls the workflow DB, enforces the six-stage routing policy,
+and manages Agent Docker containers. FastAPI/frontend and PostgreSQL are separate
+deployable systems; this repository consumes their documented contracts.
 
 All LLM-backed stages use Upstage Solar Pro 3 (`solar-pro3`) through
 `https://api.upstage.ai/v1`. Filter Document Parse and dedup vector search are
 separate non-LLM APIs and keep their own model settings.
 
+- [Architecture](docs/architecture.md)
+- [FastAPI and database contract](docs/api-contract.md)
+- [Installation and operations](docs/operations.md)
+
 ~~~
 filter -> parser -> fact_check -> dedup -> debate -> final_audit
 ~~~
 
-A workflow runs its stages sequentially. Different workflows may run at the same time, but the total number of RUNNING Agent jobs is capped at 12.
+A workflow runs its stages sequentially. Different workflows may run at the
+same time. Effective concurrency is the smaller of the configured job limit and
+the number of unique configured Upstage API keys.
 
 Experiment workflows may set `metadata.experiment_mode` to
 `vector_drop_on` or `vector_drop_off`. The on mode drops before debate when
@@ -31,7 +39,7 @@ predictions and a ground-truth template under `results/<batch>`.
 
 ## Behavior
 
-- The frontend submits new reports through POST /upstageknu2607/reports.
+- The frontend submits new reports through `POST /api/reports`.
 - The daemon only manages workflows with metadata.dispatch_mode=orchestrator.
   It atomically claims one eligible workflow_agent_jobs row and changes it to RUNNING.
 - Workflows written by result-only integration modules are ignored when that marker is absent.
@@ -57,23 +65,21 @@ predictions and a ground-truth template under `results/<batch>`.
 
 ## First setup
 
-The existing FastAPI API must be reachable from Agent containers. Start it on all host interfaces:
+Deploy the PostgreSQL schema and FastAPI/frontend system first. FastAPI must
+listen on `0.0.0.0:8000` so Agent containers can reach it. Then install this
+repository:
 
-~~~
-cd /home/ubuntu
-API_HOST=0.0.0.0 make api
-~~~
-
-Then set up this project:
-
-~~~
-cd /home/ubuntu/orchestrator
-cp .env.example .env
-make install
+~~~bash
+git clone git@github.com:upstageknu/orchestrator.git
+cd orchestrator
+./scripts/install.sh
+$EDITOR .env
+./scripts/doctor.sh
 ~~~
 
-Fill `UPSTAGE_API_KEY` in `.env`. The same key, base URL, and Solar model are
-injected into every LLM-backed Agent container. Do not commit that file.
+`doctor.sh` checks Docker, FastAPI, PostgreSQL schema, API key slots, and SSH
+read access to all private Agent repositories. To install the rendered systemd
+unit, run `./scripts/install.sh --service` after doctor passes.
 
 Run the daemon in terminal 1:
 
@@ -139,23 +145,19 @@ FACT_CHECK_REPO_HOST_PATH=/absolute/path/to/source/tree
 
 The daemon mounts it read-only at /repo.
 
-## Agent integration branches
+## Private Agent repositories
 
-Each cloned Agent repository is on orchestrator/integration-contract with a separate local commit:
-
-| Agent | Commit |
-|---|---|
-| filter | 026a6ab |
-| parser | e2cfc9a |
-| fact_check | e79154a |
-| dedup | b0fa9bf |
-| debate | 4e3b8cb |
-| final_audit | 76fd119 |
-
-These commits are intended to be pushed from each nested repository as individual PRs later.
+Agent sources are intentionally excluded from this Git repository. On first
+startup, the orchestrator clones the six SSH URLs in `config/agents.toml` into
+`agents/`. The service account therefore needs GitHub read access. Development
+uses private forks, while runtime `origin` should continue to point to the
+organization upstream.
 
 ## Operational notes
 
-The daemon takes a PostgreSQL advisory lock, so only one instance controls this workflow DB at a time. On a daemon restart, any old RUNNING job becomes FAILED; this matches the current no-retry policy.
+The daemon takes a PostgreSQL advisory lock, so only one instance controls this
+workflow DB at a time. On a daemon restart, any old RUNNING job becomes FAILED;
+this matches the current no-retry policy. See [operations](docs/operations.md)
+before restarting a busy service.
 
 The current flow intentionally treats a successful filter result as a successful stage even if its semantic judgment is negative. If a negative filter result should halt the pipeline, add that as an explicit routing rule rather than treating it as a transport failure.

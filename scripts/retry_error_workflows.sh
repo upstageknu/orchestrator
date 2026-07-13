@@ -48,7 +48,7 @@ submit_mode() {
           },
           workflow: {input: {raw_report_txt: $raw_report_txt}}
         }' |
-        curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- "${API_BASE_URL}/upstageknu2607/db/workflows"
+        curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- "${API_BASE_URL}/api/workflows"
     )"
     retry_report_id="$(jq -er '.workflow.report_id' <<<"$response")"
     printf '%s,%s,%s,%s\n' "$case_id" "$mode" "$original_report_id" "$retry_report_id" >>"${RESULT_DIR}/manifest.csv"

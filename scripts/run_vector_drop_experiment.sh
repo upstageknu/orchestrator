@@ -133,7 +133,7 @@ submit_round() {
           -X POST \
           -H 'Content-Type: application/json' \
           --data-binary @- \
-          "${API_BASE_URL}/upstageknu2607/db/workflows"
+          "${API_BASE_URL}/api/workflows"
     )"
     report_id="$(jq -er '.workflow.report_id' <<<"$response")"
     printf '%s,%s,%s\n' "$case_id" "$mode" "$report_id" >>"$MANIFEST"
