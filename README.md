@@ -10,6 +10,7 @@ separate non-LLM APIs and keep their own model settings.
 
 - [Architecture](docs/architecture.md)
 - [FastAPI and database contract](docs/api-contract.md)
+- [PostgreSQL contract](docs/database.md)
 - [Installation and operations](docs/operations.md)
 
 ~~~
