@@ -33,10 +33,9 @@ The job and invocation tables must include `token_usage JSONB`. Job statuses
 used by this service include `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`,
 `SKIPPED`, and `CANCELLED`.
 
-Only workflows whose metadata contains `"dispatch_mode": "orchestrator"` are
-eligible for polling. This prevents the service from claiming result-only rows
-written by other integration modules.
+The poller ignores `dispatch_mode`. The current FastAPI `POST /api/workflows` contract may still require `metadata.dispatch_mode=orchestrator` only to create the six queue rows; `POST /api/reports` supplies it automatically.
 
+Workflows without `experiment_mode` use the normal pipeline and continue from `dedup` to `debate`.
 ## Agent invocation input
 
 Every Agent receives:

@@ -40,9 +40,7 @@ predictions and a ground-truth template under `results/<batch>`.
 ## Behavior
 
 - The frontend submits new reports through `POST /api/reports`.
-- The daemon only manages workflows with metadata.dispatch_mode=orchestrator.
-  It atomically claims one eligible workflow_agent_jobs row and changes it to RUNNING.
-- Workflows written by result-only integration modules are ignored when that marker is absent.
+- The daemon atomically claims one eligible `workflow_agent_jobs` row and changes it to `RUNNING`.
 - It passes report_id, trace_id, request_id, and agent_job_id to the Agent /invoke.
 - A successful Agent callback marks the exact claimed job as SUCCEEDED.
 - There is no orchestrator retry. A filter or parser failure marks all later
@@ -110,9 +108,7 @@ samples. It should call `POST /api/reports` with:
 }
 ~~~
 
-The API generates a new report_id and six queued Agent jobs. Result-only
-integration modules continue to use the internal DB API without dispatch_mode,
-so their stored outputs are never claimed.
+The API generates a new report_id and six queued Agent jobs. Every eligible queued workflow is polled regardless of metadata.
 
 For one eligible Agent job only:
 

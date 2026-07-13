@@ -15,12 +15,12 @@ while true; do
   if [[ -t 1 ]]; then
     printf '\033[2J\033[H'
   fi
-  printf '%s  dispatch_mode=orchestrator\n\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+  printf '%s\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
   if [[ -n "$REPORT_ID" ]]; then
     report_ids=("$REPORT_ID")
   else
-    list_response="$(curl -fsS "${WORKFLOWS_URL}?dispatch_mode=orchestrator&limit=200")"
+    list_response="$(curl -fsS "${WORKFLOWS_URL}?limit=200")"
     mapfile -t report_ids < <(jq -r '.workflows[].report_id' <<<"$list_response")
   fi
 
