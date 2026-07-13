@@ -75,13 +75,13 @@ def test_other_agent_fallback_keeps_output():
     assert Orchestrator.output_for_agent("dedup", output) == output
 
 
-def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path):
+def test_agent_environment_uses_agent_specific_llm_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("UPSTAGE_API_KEY", "upstage-key")
     monkeypatch.setenv("UPSTAGE_BASE_URL", "https://api.upstage.ai/v1")
     monkeypatch.setenv("SOLAR_MODEL", "solar-pro3")
-    monkeypatch.setenv("LLM_API_KEY", "legacy-key")
-    monkeypatch.setenv("LLM_BASE_URL", "https://legacy.invalid/v1")
-    monkeypatch.setenv("LLM_MODEL", "legacy-model")
+    monkeypatch.setenv("DEBATE_LLM_API_KEY", "xai-key")
+    monkeypatch.setenv("DEBATE_LLM_BASE_URL", "https://api.x.ai/v1")
+    monkeypatch.setenv("DEBATE_LLM_MODEL", "grok-4")
 
     spec = AgentSpec(
         name="debate",
@@ -106,10 +106,10 @@ def test_agent_environment_uses_canonical_upstage_settings(monkeypatch, tmp_path
 
     environment = DockerRuntime(settings)._agent_environment(spec, "upstage-key")
 
-    assert environment["UPSTAGE_API_KEY"] == "upstage-key"
-    assert environment["UPSTAGE_BASE_URL"] == "https://api.upstage.ai/v1"
-    assert environment["SOLAR_MODEL"] == "solar-pro3"
-    assert not {"LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"} & environment.keys()
+    assert environment["LLM_API_KEY"] == "xai-key"
+    assert environment["LLM_BASE_URL"] == "https://api.x.ai/v1"
+    assert environment["LLM_MODEL"] == "grok-4"
+    assert not {"UPSTAGE_API_KEY", "UPSTAGE_BASE_URL", "SOLAR_MODEL"} & environment.keys()
 
     dedup_spec = AgentSpec(
         name="dedup",

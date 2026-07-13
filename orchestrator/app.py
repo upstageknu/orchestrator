@@ -923,7 +923,7 @@ class DockerRuntime:
             env["DATABASE_URL"] = self.settings.container_api_base_url
 
         names = {"ORCHESTRATOR_API_KEY"}
-        if spec.name in {"filter", "parser", "fact_check", "debate", "final_audit"}:
+        if spec.name in {"filter", "parser", "fact_check", "final_audit"}:
             names.update(
                 {
                     "UPSTAGE_BASE_URL",
@@ -933,6 +933,19 @@ class DockerRuntime:
             if not upstage_api_key:
                 raise RuntimeError(f"{spec.name} requires an Upstage API key slot")
             env["UPSTAGE_API_KEY"] = upstage_api_key
+        if spec.name == "debate":
+            debate_key = os.getenv("DEBATE_LLM_API_KEY", "").strip()
+            if not debate_key:
+                raise RuntimeError("debate requires DEBATE_LLM_API_KEY")
+            env.update(
+                {
+                    "LLM_API_KEY": debate_key,
+                    "LLM_BASE_URL": os.getenv(
+                        "DEBATE_LLM_BASE_URL", "https://api.x.ai/v1"
+                    ),
+                    "LLM_MODEL": os.getenv("DEBATE_LLM_MODEL", "grok-4"),
+                }
+            )
         if spec.name in {"filter", "parser"}:
             names.update({"DOCUMENT_PARSE_URL", "DOCUMENT_PARSE_MODEL"})
         if spec.name == "fact_check":
