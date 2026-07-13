@@ -50,7 +50,8 @@ predictions and a ground-truth template under `results/<batch>`.
 - A successful filter result with confidence below 0.6 drops the workflow. A
   successful fact_check result also drops it when any library function, commit,
   or header has `exists=false`, or any function call has `valid=false`. Dropped
-  workflows use status `DROPPED` and all later pending stages become `SKIPPED`.
+  workflows use status `DROPPED`; ordinary later stages become `SKIPPED`, then
+  `final_audit` still runs. A successful audit preserves `DROPPED`.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.
 - Upstage keys form a global worker-slot pool. `UPSTAGE_API_KEY` is slot 1 and
   `UPSTAGE_API_KEY_2` through `_4` are optional slots. Each key can run at most

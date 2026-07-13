@@ -33,7 +33,8 @@ min(ORCHESTRATOR_MAX_ACTIVE_JOBS, configured unique Upstage key slots)
 
 There is no automatic retry. Filter and parser must succeed. From fact_check
 onward, a failed stage does not block the next stage, except that final_audit
-failure marks the workflow failed.
+failure marks the workflow failed. A policy drop skips the remaining ordinary
+stages and routes directly to final_audit; a successful audit preserves DROPPED.
 
 ## Agent source ownership
 

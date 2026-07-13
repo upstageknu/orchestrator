@@ -142,7 +142,8 @@ QUEUED/RUNNING
 - `filter` and `parser` must succeed before downstream execution.
 - A filter confidence below `0.6` changes the workflow to `DROPPED`.
 - Fact-check policy can also change the workflow to `DROPPED`; remaining
-  pending stages become `SKIPPED`.
+  ordinary stages become `SKIPPED`, but `final_audit` still runs. A successful
+  audit preserves `DROPPED`; an audit execution failure changes it to `FAILED`.
 - From `fact_check` onward, a failed stage does not prevent the next eligible
   stage from running.
 - A failed `final_audit` makes the workflow `FAILED`.

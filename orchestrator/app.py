@@ -383,7 +383,7 @@ class WorkflowDatabase:
                             to_jsonb('DROPPED'::text),
                             true
                         ),
-                        completed_at = coalesce(completed_at, now())
+                        completed_at = NULL
                     FROM drop_stage
                     WHERE workflow.report_id = drop_stage.report_id
                       AND drop_stage.position IS NOT NULL
@@ -400,6 +400,7 @@ class WorkflowDatabase:
                     result_message = 'skipped because workflow was dropped'
                 FROM pipeline AS child_stage
                 WHERE child.agent_name = child_stage.agent_name
+                  AND child.agent_name <> 'final_audit'
                   AND child.status = 'PENDING'
                   AND EXISTS (
                       SELECT 1 FROM dropped
@@ -454,7 +455,7 @@ class WorkflowDatabase:
                         true
                     ),
                     completed_at = coalesce(completed_at, now())
-                WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                WHERE workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')
                   AND EXISTS (
                       SELECT 1
                       FROM workflow_agent_jobs AS job
@@ -487,10 +488,17 @@ class WorkflowDatabase:
                     FROM workflow_agent_jobs AS job
                     JOIN workflow_jobs AS workflow ON workflow.report_id = job.report_id
                     WHERE job.status = 'PENDING'
-                      AND coalesce(workflow.workflow_status, 'RUNNING')
-                          NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                      AND (
+                          coalesce(workflow.workflow_status, 'RUNNING')
+                              NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                          OR (
+                              job.agent_name = 'final_audit'
+                              AND workflow.workflow_status = 'DROPPED'
+                          )
+                      )
                       AND NOT (
-                          EXISTS (
+                          job.agent_name <> 'final_audit'
+                          AND EXISTS (
                               SELECT 1 FROM workflow_agent_jobs AS filter_job
                               WHERE filter_job.report_id = workflow.report_id
                                 AND filter_job.agent_name = 'filter'
@@ -500,7 +508,8 @@ class WorkflowDatabase:
                           AND (workflow.workflow #>> '{agent_results,bug_report_checker,confidence}')::double precision < 0.6
                       )
                       AND NOT (
-                          EXISTS (
+                          job.agent_name <> 'final_audit'
+                          AND EXISTS (
                               SELECT 1 FROM workflow_agent_jobs AS fact_job
                               WHERE fact_job.report_id = workflow.report_id
                                 AND fact_job.agent_name = 'fact_check'
@@ -526,7 +535,8 @@ class WorkflowDatabase:
                           )
                       )
                       AND NOT (
-                          coalesce(workflow.metadata ->> 'experiment_mode', '') = 'vector_drop_on'
+                          job.agent_name <> 'final_audit'
+                          AND coalesce(workflow.metadata ->> 'experiment_mode', '') = 'vector_drop_on'
                           AND EXISTS (
                               SELECT 1 FROM workflow_agent_jobs AS dedup_job
                               WHERE dedup_job.report_id = workflow.report_id
@@ -595,11 +605,14 @@ class WorkflowDatabase:
                           )
                           OR (
                               job.agent_name = 'final_audit'
-                              AND EXISTS (
-                                  SELECT 1 FROM workflow_agent_jobs AS parent
-                                  WHERE parent.report_id = job.report_id
-                                    AND parent.agent_name = 'debate'
-                                    AND parent.status IN ('SUCCEEDED', 'FAILED')
+                              AND (
+                                  workflow.workflow_status = 'DROPPED'
+                                  OR EXISTS (
+                                      SELECT 1 FROM workflow_agent_jobs AS parent
+                                      WHERE parent.report_id = job.report_id
+                                        AND parent.agent_name = 'debate'
+                                        AND parent.status IN ('SUCCEEDED', 'FAILED')
+                                  )
                               )
                           )
                       )
