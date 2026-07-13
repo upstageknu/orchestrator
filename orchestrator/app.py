@@ -25,6 +25,7 @@ from psycopg.types.json import Jsonb
 
 PIPELINE = ("filter", "parser", "fact_check", "dedup", "debate", "final_audit")
 TERMINAL_STATUSES = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"}
+SEMANTIC_DROP_THRESHOLD = 0.80
 LOG = logging.getLogger("workflow_orchestrator")
 
 
@@ -273,34 +274,44 @@ class WorkflowDatabase:
         )
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute(
-                '''
-                UPDATE workflow_agent_jobs AS dedup
-                SET status = 'SKIPPED',
-                    completed_at = now(),
-                    error = jsonb_build_object(
-                        'type', 'experiment_vector_disabled',
-                        'message', 'vector DB disabled for experiment mode'
-                    ),
-                    result_code = 'SKIPPED',
-                    result_message = 'vector DB disabled for experiment mode'
-                FROM workflow_jobs AS workflow
-                WHERE dedup.report_id = workflow.report_id
-                  AND dedup.agent_name = 'dedup'
-                  AND dedup.status = 'PENDING'
-                  AND workflow.metadata ->> 'experiment_mode' = 'vector_drop_off'
-                  AND workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
-                  AND EXISTS (
-                      SELECT 1 FROM workflow_agent_jobs AS fact_job
-                      WHERE fact_job.report_id = workflow.report_id
-                        AND fact_job.agent_name = 'fact_check'
-                        AND fact_job.status IN ('SUCCEEDED', 'FAILED')
-                  )
-                '''
-            )
-            experiment_skipped = cursor.rowcount
-            cursor.execute(
                 f'''
                 WITH pipeline(agent_name, position) AS (VALUES {pipeline_values}),
+                dedup_matches AS (
+                    SELECT workflow.report_id,
+                           item,
+                           CASE
+                               WHEN jsonb_typeof(item -> 'semantic_similarity') = 'number'
+                               THEN (item ->> 'semantic_similarity')::double precision
+                               WHEN jsonb_typeof(item -> 'best_similarity') = 'number'
+                               THEN (item ->> 'best_similarity')::double precision
+                               WHEN jsonb_typeof(item -> 'score') = 'number'
+                               THEN (item ->> 'score')::double precision
+                           END AS score
+                    FROM workflow_jobs AS workflow
+                    JOIN workflow_agent_jobs AS dedup_job
+                      ON dedup_job.report_id = workflow.report_id
+                     AND dedup_job.agent_name = 'dedup'
+                     AND dedup_job.status = 'SUCCEEDED'
+                    CROSS JOIN LATERAL jsonb_array_elements(
+                        CASE
+                            WHEN jsonb_typeof(dedup_job.output -> 'matches') = 'array'
+                             AND jsonb_array_length(dedup_job.output -> 'matches') > 0
+                            THEN dedup_job.output -> 'matches'
+                            WHEN jsonb_typeof(dedup_job.output -> 'candidates') = 'array'
+                             AND jsonb_array_length(dedup_job.output -> 'candidates') > 0
+                            THEN dedup_job.output -> 'candidates'
+                            WHEN jsonb_typeof(dedup_job.output #> '{{raw_dedup_response,agent_results,dedup,matches}}') = 'array'
+                            THEN dedup_job.output #> '{{raw_dedup_response,agent_results,dedup,matches}}'
+                            ELSE '[]'::jsonb
+                        END
+                    ) AS item
+                ),
+                best_dedup_match AS (
+                    SELECT DISTINCT ON (report_id) report_id, item, score
+                    FROM dedup_matches
+                    WHERE score IS NOT NULL
+                    ORDER BY report_id, score DESC
+                ),
                 drop_stage AS (
                     SELECT workflow.report_id,
                            CASE
@@ -342,71 +353,76 @@ class WorkflowDatabase:
                                    )
                                )
                                THEN 3
-                               WHEN workflow.metadata ->> 'experiment_mode' = 'vector_drop_on'
-                               AND EXISTS (
-                                   SELECT 1 FROM workflow_agent_jobs AS dedup_job
-                                   WHERE dedup_job.report_id = workflow.report_id
-                                     AND dedup_job.agent_name = 'dedup'
-                                     AND dedup_job.status = 'SUCCEEDED'
-                               )
-                               AND coalesce(
-                                   (
-                                       SELECT max((item ->> 'semantic_similarity')::double precision)
-                                       FROM workflow_agent_jobs AS score_job
-                                       CROSS JOIN LATERAL jsonb_array_elements(
-                                           coalesce(
-                                               score_job.output #> '{{raw_dedup_response,agent_results,dedup,matches}}',
-                                               '[]'::jsonb
-                                           )
-                                       ) AS item
-                                       WHERE score_job.report_id = workflow.report_id
-                                         AND score_job.agent_name = 'dedup'
-                                         AND score_job.status = 'SUCCEEDED'
-                                         AND jsonb_typeof(item -> 'semantic_similarity') = 'number'
-                                   ),
-                                   -1.0
-                               ) < coalesce(
-                                   nullif(workflow.metadata ->> 'semantic_threshold', '')::double precision,
-                                   0.70
-                               )
+                               WHEN best.score >= {SEMANTIC_DROP_THRESHOLD}
                                THEN 4
-                           END AS position
+                           END AS position,
+                           best.item AS best_match,
+                           best.score AS best_similarity
                     FROM workflow_jobs AS workflow
+                    LEFT JOIN best_dedup_match AS best ON best.report_id = workflow.report_id
                     WHERE workflow.workflow_status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED', 'DROPPED')
+                ),
+                drop_decision AS (
+                    SELECT report_id,
+                           position,
+                           CASE
+                               WHEN position = 4 THEN jsonb_build_object(
+                                   'type', 'semantic_similarity_threshold_met',
+                                   'message', 'similar report met semantic similarity threshold',
+                                   'threshold', {SEMANTIC_DROP_THRESHOLD},
+                                   'best_similarity', best_similarity,
+                                   'best_match', jsonb_build_object(
+                                       'report_id', coalesce(best_match ->> 'report_id', best_match ->> 'id'),
+                                       'title', coalesce(best_match ->> 'title', best_match ->> 'report_title'),
+                                       'url', coalesce(best_match ->> 'url', best_match ->> 'report_url')
+                                   )
+                               )
+                               ELSE jsonb_build_object(
+                                   'type', 'validation_policy_failed',
+                                   'message', 'workflow dropped by validation policy',
+                                   'stage_position', position
+                               )
+                           END AS drop_reason
+                    FROM drop_stage
+                    WHERE position IS NOT NULL
                 ),
                 dropped AS (
                     UPDATE workflow_jobs AS workflow
                     SET workflow_status = 'DROPPED',
                         workflow = jsonb_set(
-                            workflow,
-                            '{{workflow_status}}',
-                            to_jsonb('DROPPED'::text),
+                            jsonb_set(workflow, '{{workflow_status}}', to_jsonb('DROPPED'::text), true),
+                            '{{drop_reason}}',
+                            drop_decision.drop_reason,
                             true
                         ),
                         completed_at = NULL
-                    FROM drop_stage
-                    WHERE workflow.report_id = drop_stage.report_id
-                      AND drop_stage.position IS NOT NULL
-                    RETURNING workflow.report_id, drop_stage.position
+                    FROM drop_decision
+                    WHERE workflow.report_id = drop_decision.report_id
+                    RETURNING workflow.report_id, drop_decision.position, drop_decision.drop_reason
+                ),
+                drop_events AS (
+                    INSERT INTO workflow_events (report_id, source, level, event_type, message, payload)
+                    SELECT report_id, 'orchestrator', 'INFO', 'workflow.dropped',
+                           drop_reason ->> 'message', drop_reason
+                    FROM dropped
+                    RETURNING report_id
                 )
                 UPDATE workflow_agent_jobs AS child
                 SET status = 'SKIPPED',
                     completed_at = now(),
                     error = jsonb_build_object(
                         'type', 'workflow_dropped',
-                        'message', 'workflow dropped by validation policy'
+                        'message', dropped.drop_reason ->> 'message',
+                        'drop_reason', dropped.drop_reason
                     ),
                     result_code = 'DROPPED',
-                    result_message = 'skipped because workflow was dropped'
-                FROM pipeline AS child_stage
+                    result_message = dropped.drop_reason ->> 'message'
+                FROM pipeline AS child_stage, dropped
                 WHERE child.agent_name = child_stage.agent_name
                   AND child.agent_name <> 'final_audit'
                   AND child.status = 'PENDING'
-                  AND EXISTS (
-                      SELECT 1 FROM dropped
-                      WHERE dropped.report_id = child.report_id
-                        AND dropped.position < child_stage.position
-                  )
+                  AND dropped.report_id = child.report_id
+                  AND dropped.position < child_stage.position
                 '''
             )
             dropped_skipped = cursor.rowcount
@@ -465,7 +481,7 @@ class WorkflowDatabase:
                   )
                 '''
             )
-        return skipped + dropped_skipped + experiment_skipped
+        return skipped + dropped_skipped
 
     def claim_next_job(self, capacity: int) -> Job | None:
         trace_id = f"trace-{uuid.uuid4()}"
@@ -536,7 +552,6 @@ class WorkflowDatabase:
                       )
                       AND NOT (
                           job.agent_name <> 'final_audit'
-                          AND coalesce(workflow.metadata ->> 'experiment_mode', '') = 'vector_drop_on'
                           AND EXISTS (
                               SELECT 1 FROM workflow_agent_jobs AS dedup_job
                               WHERE dedup_job.report_id = workflow.report_id
@@ -545,24 +560,34 @@ class WorkflowDatabase:
                           )
                           AND coalesce(
                               (
-                                  SELECT max((item ->> 'semantic_similarity')::double precision)
+                                  SELECT max(CASE
+                                      WHEN jsonb_typeof(item -> 'semantic_similarity') = 'number'
+                                      THEN (item ->> 'semantic_similarity')::double precision
+                                      WHEN jsonb_typeof(item -> 'best_similarity') = 'number'
+                                      THEN (item ->> 'best_similarity')::double precision
+                                      WHEN jsonb_typeof(item -> 'score') = 'number'
+                                      THEN (item ->> 'score')::double precision
+                                  END)
                                   FROM workflow_agent_jobs AS score_job
                                   CROSS JOIN LATERAL jsonb_array_elements(
-                                      coalesce(
-                                          score_job.output #> '{raw_dedup_response,agent_results,dedup,matches}',
-                                          '[]'::jsonb
-                                      )
+                                      CASE
+                                          WHEN jsonb_typeof(score_job.output -> 'matches') = 'array'
+                                           AND jsonb_array_length(score_job.output -> 'matches') > 0
+                                          THEN score_job.output -> 'matches'
+                                          WHEN jsonb_typeof(score_job.output -> 'candidates') = 'array'
+                                           AND jsonb_array_length(score_job.output -> 'candidates') > 0
+                                          THEN score_job.output -> 'candidates'
+                                          WHEN jsonb_typeof(score_job.output #> '{raw_dedup_response,agent_results,dedup,matches}') = 'array'
+                                          THEN score_job.output #> '{raw_dedup_response,agent_results,dedup,matches}'
+                                          ELSE '[]'::jsonb
+                                      END
                                   ) AS item
                                   WHERE score_job.report_id = workflow.report_id
                                     AND score_job.agent_name = 'dedup'
                                     AND score_job.status = 'SUCCEEDED'
-                                    AND jsonb_typeof(item -> 'semantic_similarity') = 'number'
                               ),
                               -1.0
-                          ) < coalesce(
-                              nullif(workflow.metadata ->> 'semantic_threshold', '')::double precision,
-                              0.70
-                          )
+                          ) >= 0.80
                       )
                       AND (
                           job.agent_name = 'filter'
@@ -586,7 +611,6 @@ class WorkflowDatabase:
                           )
                           OR (
                               job.agent_name = 'dedup'
-                              AND coalesce(workflow.metadata ->> 'experiment_mode', '') <> 'vector_drop_off'
                               AND EXISTS (
                                   SELECT 1 FROM workflow_agent_jobs AS parent
                                   WHERE parent.report_id = job.report_id

@@ -21,23 +21,6 @@ A workflow runs its stages sequentially. Different workflows may run at the
 same time. Effective concurrency is the smaller of the configured job limit and
 the number of unique configured Upstage API keys.
 
-Experiment workflows may set `metadata.experiment_mode` to
-`vector_drop_on` or `vector_drop_off`. The on mode drops before debate when
-the best dedup semantic similarity is below `metadata.semantic_threshold`
-(default 0.70), including an empty candidate set. The off mode skips dedup and
-continues directly to debate. Normal workflows are unaffected.
-
-Run the paired 100-report vector-drop experiment (200 workflows total) with:
-
-~~~
-./scripts/run_vector_drop_experiment.sh /home/ubuntu/server_raw_inputs_100.zip
-~~~
-
-The ZIP must contain exactly 100 non-empty `.txt` files with raw reports, or
-100 `.json` files containing `raw_input_text`. The script runs
-`vector_drop_on` to completion before `vector_drop_off`, then writes per-case
-predictions and a ground-truth template under `results/<batch>`.
-
 ## Behavior
 
 - The frontend submits new reports through `POST /api/reports`.
@@ -49,7 +32,9 @@ predictions and a ground-truth template under `results/<batch>`.
   reaches SUCCEEDED or FAILED; a final_audit failure marks the workflow FAILED.
 - A successful filter result with confidence below 0.6 drops the workflow. A
   successful fact_check result also drops it when any library function, commit,
-  or header has `exists=false`, or any function call has `valid=false`. Dropped
+  or header has `exists=false`, or any function call has `valid=false`. After
+  dedup succeeds, a best semantic similarity of 0.80 or greater also drops the
+  workflow and records the matched report ID, title, URL, and score. Dropped
   workflows use status `DROPPED`; ordinary later stages become `SKIPPED`, then
   `final_audit` still runs. A successful audit preserves `DROPPED`.
 - One warm container per Agent starts at daemon startup. If that Agent is busy, an already-built replica is created; only active jobs count toward the global limit of 12.

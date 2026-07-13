@@ -79,6 +79,11 @@ def test_drop_skips_ordinary_children_but_keeps_final_audit_pending() -> None:
     drop_sql = next(sql for sql in cursor.queries if "workflow_dropped" in sql)
     assert "completed_at = NULL" in drop_sql
     assert "child.agent_name <> 'final_audit'" in drop_sql
+    assert "best.score >= 0.8" in drop_sql
+    assert "semantic_similarity_threshold_met" in drop_sql
+    assert "best_match" in drop_sql
+    assert "workflow.dropped" in drop_sql
+    assert "experiment_mode" not in drop_sql
 
 
 def test_dropped_workflow_can_claim_final_audit_without_debate() -> None:
@@ -92,6 +97,8 @@ def test_dropped_workflow_can_claim_final_audit_without_debate() -> None:
     candidate_sql = next(sql for sql in cursor.queries if "WITH candidate AS" in sql)
     assert "workflow.workflow_status = 'DROPPED'" in candidate_sql
     assert "job.agent_name = 'final_audit'" in candidate_sql
+    assert ">= 0.80" in candidate_sql
+    assert "experiment_mode" not in candidate_sql
 
 
 def test_failed_final_audit_can_change_dropped_workflow_to_failed() -> None:

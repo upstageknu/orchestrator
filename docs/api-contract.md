@@ -36,8 +36,8 @@ used by this service include `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`,
 See `docs/database.md` for the detailed relational schema, lifecycle, and
 backup contract.
 
-Workflows without `experiment_mode` use the normal pipeline and continue from
-`dedup` to `debate`.
+Every workflow runs dedup. A best semantic similarity of 0.80 or greater drops
+it before debate and records the best matching report in the drop reason.
 
 ## Agent invocation input
 
