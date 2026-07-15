@@ -324,8 +324,13 @@ class WorkflowDatabase:
                             AND filter_job.agent_name = 'filter'
                             AND filter_job.status = 'SUCCEEDED'
                       )
-                      AND jsonb_typeof(workflow.workflow #> '{{agent_results,bug_report_checker,confidence}}') = 'number'
-                      AND (workflow.workflow #>> '{{agent_results,bug_report_checker,confidence}}')::double precision < 0.6
+                      AND (
+                          workflow.workflow #> '{{agent_results,bug_report_checker,is_bug_report}}' = 'false'::jsonb
+                          OR (
+                              jsonb_typeof(workflow.workflow #> '{{agent_results,bug_report_checker,confidence}}') = 'number'
+                              AND (workflow.workflow #>> '{{agent_results,bug_report_checker,confidence}}')::double precision < 0.6
+                          )
+                      )
 
                     UNION ALL
 
@@ -545,8 +550,13 @@ class WorkflowDatabase:
                                 AND filter_job.agent_name = 'filter'
                                 AND filter_job.status = 'SUCCEEDED'
                           )
-                          AND jsonb_typeof(workflow.workflow #> '{agent_results,bug_report_checker,confidence}') = 'number'
-                          AND (workflow.workflow #>> '{agent_results,bug_report_checker,confidence}')::double precision < 0.6
+                          AND (
+                              workflow.workflow #> '{agent_results,bug_report_checker,is_bug_report}' = 'false'::jsonb
+                              OR (
+                                  jsonb_typeof(workflow.workflow #> '{agent_results,bug_report_checker,confidence}') = 'number'
+                                  AND (workflow.workflow #>> '{agent_results,bug_report_checker,confidence}')::double precision < 0.6
+                              )
+                          )
                       )
                       AND NOT (
                           job.agent_name <> 'final_audit'

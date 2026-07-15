@@ -87,6 +87,8 @@ def test_drop_skips_ordinary_children_but_keeps_final_audit_pending() -> None:
     assert "drop_candidates AS" in drop_sql
     assert "UNION ALL" in drop_sql
     assert "ORDER BY report_id, position" in drop_sql
+    assert "bug_report_checker,is_bug_report" in drop_sql
+    assert "= 'false'::jsonb" in drop_sql
     assert "experiment_mode" not in drop_sql
 
 
@@ -102,6 +104,8 @@ def test_dropped_workflow_can_claim_final_audit_without_debate() -> None:
     assert "workflow.workflow_status = 'DROPPED'" in candidate_sql
     assert "job.agent_name = 'final_audit'" in candidate_sql
     assert ">= %s" in candidate_sql
+    assert "bug_report_checker,is_bug_report" in candidate_sql
+    assert "= 'false'::jsonb" in candidate_sql
     assert "experiment_mode" not in candidate_sql
 
 
